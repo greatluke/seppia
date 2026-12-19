@@ -10,10 +10,11 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "core/safetensors.h"
+#include "core/checkpoint.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
+#include "models/common/dflash2_checkpoint.h"
 #include "models/common/spec_helpers.h"
 #include "models/common/suffix.h"
 #include "nn/ctx.h"
@@ -30,6 +31,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -718,53 +720,75 @@ void run_commit_graph(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps
     }
 }
 
-safetensors::Entry require_tensor(const safetensors::Bundle& bundle, std::string_view name) {
-    if (auto e = bundle.find(name)) return e;
-    const std::string prefixed = std::string("model.") + std::string(name);
-    if (auto e = bundle.find(prefixed)) return e;
-    if (name == "fc.weight") {
-        if (auto e = bundle.find("encoder.fc.weight")) return e;
-    } else if (name == "hidden_norm.weight") {
-        if (auto e = bundle.find("encoder.output_norm_enc.weight")) return e;
-    }
-    throw std::runtime_error("dflash2: missing required tensor " + std::string(name));
-}
+constexpr std::size_t k_host_stage_chunk_bytes = std::size_t{16} << 20;
 
-void check_shape(const safetensors::TensorInfo& info, std::initializer_list<int64_t> want) {
-    SEPPIA_CHECK(info.shape.size() == want.size(),
-                 "dflash2: tensor rank mismatch for " + info.name);
-    std::size_t idx = 0;
-    for (int64_t d : want) {
-        SEPPIA_CHECK(info.shape[idx] == d, "dflash2: tensor shape mismatch for " + info.name);
-        ++idx;
-    }
-}
-
-void upload_tensor_as_bf16(const safetensors::Entry& e, void* dst_dev, cuda::Uploader& uploader,
-                           Stream stream) {
-    const weights::Storage st = e->require_storage();
-    if (st == weights::Storage::bf16) {
+void upload_matrix_as_bf16(const checkpoint::TensorInfo& t, int rows, int cols, void* dst_base,
+                           cuda::Uploader& uploader, Stream stream) {
+    validate_checkpoint_matrix_bytes(t, rows, cols, "dflash2");
+    const std::size_t row_bf16_bytes = static_cast<std::size_t>(cols) * sizeof(uint16_t);
+    if (t.storage == weights::Storage::bf16) {
         const cuda::UploadSlice slice{
-            e.file->mapped_file(),
-            e->file_offset,
-            e->bytes,
-            dst_dev,
-            nullptr,
+            t.mapped,
+            t.file_offset,
+            t.bytes,
+            dst_base,
+            t.mapped != nullptr ? nullptr : reinterpret_cast<const std::byte*>(t.data),
         };
         uploader.upload(std::span<const cuda::UploadSlice>(&slice, 1), stream);
         return;
     }
-    const std::vector<float> vals = e.file->read_f32(e->name);
-    std::vector<uint16_t> bf16(vals.size());
-    for (std::size_t i = 0; i < vals.size(); ++i) bf16[i] = f32_to_bf16(vals[i]);
-    const cuda::UploadSlice slice{
-        nullptr,
-        0,
-        bf16.size() * sizeof(uint16_t),
-        dst_dev,
-        reinterpret_cast<const std::byte*>(bf16.data()),
-    };
-    uploader.upload(std::span<const cuda::UploadSlice>(&slice, 1), stream);
+    std::size_t rows_per_chunk = k_host_stage_chunk_bytes / row_bf16_bytes;
+    if (rows_per_chunk == 0) rows_per_chunk = 1;
+    if (rows_per_chunk > static_cast<std::size_t>(rows)) {
+        rows_per_chunk = static_cast<std::size_t>(rows);
+    }
+    std::vector<uint16_t> chunk(rows_per_chunk * static_cast<std::size_t>(cols));
+    for (int row = 0; row < rows;) {
+        const int n = static_cast<int>(
+            std::min<std::size_t>(rows_per_chunk, static_cast<std::size_t>(rows - row)));
+        convert_checkpoint_rows_to_bf16(t, rows, cols, row, n, chunk.data());
+        const std::size_t bytes = static_cast<std::size_t>(n) * row_bf16_bytes;
+        const cuda::UploadSlice slice{
+            nullptr,
+            0,
+            bytes,
+            static_cast<std::byte*>(dst_base) +
+                static_cast<std::size_t>(row) * row_bf16_bytes,
+            reinterpret_cast<const std::byte*>(chunk.data()),
+        };
+        uploader.upload(std::span<const cuda::UploadSlice>(&slice, 1), stream);
+        row += n;
+    }
+}
+
+void copy_matrix_as_bf16_to_host(const checkpoint::TensorInfo& t, int rows, int cols,
+                                 std::byte* host_dst, cuda::Uploader& uploader) {
+    validate_checkpoint_matrix_bytes(t, rows, cols, "dflash2");
+    const std::size_t total_bytes =
+        static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols) * sizeof(uint16_t);
+    if (t.storage == weights::Storage::bf16) {
+        if (t.mapped != nullptr) {
+            uploader.read_host(host_dst, t.mapped, t.file_offset, total_bytes);
+        } else {
+            std::memcpy(host_dst, t.data, total_bytes);
+        }
+        return;
+    }
+    const std::size_t row_bytes = static_cast<std::size_t>(cols) * sizeof(uint16_t);
+    std::size_t rows_per_chunk = k_host_stage_chunk_bytes / row_bytes;
+    if (rows_per_chunk == 0) rows_per_chunk = 1;
+    if (rows_per_chunk > static_cast<std::size_t>(rows)) {
+        rows_per_chunk = static_cast<std::size_t>(rows);
+    }
+    auto* out = reinterpret_cast<uint16_t*>(host_dst);
+    for (int row = 0; row < rows;) {
+        const int n = static_cast<int>(
+            std::min<std::size_t>(rows_per_chunk, static_cast<std::size_t>(rows - row)));
+        convert_checkpoint_rows_to_bf16(t, rows, cols, row, n,
+                                        out + static_cast<std::size_t>(row) *
+                                                  static_cast<std::size_t>(cols));
+        row += n;
+    }
 }
 
 struct DenseSliceBytes {
@@ -816,20 +840,16 @@ void quantize_dense_bf16(const void* bf16_dev, int rows, int cols, weights::Dens
                                                static_cast<float*>(s_dst), stream);
 }
 
-void read_f32_as_bf16_into(const safetensors::Entry& e, uint16_t* dst, std::size_t expect_elems) {
-    const std::vector<float> vals = e.file->read_f32(e->name);
-    SEPPIA_CHECK(vals.size() == expect_elems, "dflash2: float element count mismatch");
-    for (std::size_t i = 0; i < vals.size(); ++i) dst[i] = f32_to_bf16(vals[i]);
-}
-
-weights::Dense load_stacked_dense(std::span<const safetensors::Entry> entries,
+weights::Dense load_stacked_dense(std::span<const checkpoint::TensorInfo* const> entries,
                                   std::span<const int> row_counts, int cols,
                                   weights::DenseFormat fmt, cuda::Heap& heap,
                                   cuda::DeviceBuffer& stage, cuda::Uploader& uploader,
                                   Stream stream, int int4_group_elems = 128) {
     int total_rows = 0;
     for (std::size_t i = 0; i < entries.size(); ++i) {
-        check_shape(*entries[i].tensor, {row_counts[i], cols});
+        check_checkpoint_shape(*entries[i], {static_cast<int64_t>(row_counts[i]),
+                                             static_cast<int64_t>(cols)},
+                               entries[i]->name);
         total_rows += row_counts[i];
     }
     const DenseSliceBytes slice = dense_slice_bytes(total_rows, cols, fmt, int4_group_elems);
@@ -842,11 +862,10 @@ weights::Dense load_stacked_dense(std::span<const safetensors::Entry> entries,
 
     std::size_t off_bytes = 0;
     for (std::size_t i = 0; i < entries.size(); ++i) {
-        const std::size_t part_bytes = static_cast<std::size_t>(row_counts[i]) *
-                                       static_cast<std::size_t>(cols) * sizeof(uint16_t);
-        upload_tensor_as_bf16(entries[i], static_cast<std::byte*>(bf16_dst) + off_bytes, uploader,
-                              stream);
-        off_bytes += part_bytes;
+        upload_matrix_as_bf16(*entries[i], row_counts[i], cols,
+                              static_cast<std::byte*>(bf16_dst) + off_bytes, uploader, stream);
+        off_bytes += static_cast<std::size_t>(row_counts[i]) * static_cast<std::size_t>(cols) *
+                     sizeof(uint16_t);
     }
 
     if (fmt == weights::DenseFormat::bf16) {
@@ -860,11 +879,11 @@ weights::Dense load_stacked_dense(std::span<const safetensors::Entry> entries,
     return weights::Dense{q_dst, s_dst, nullptr, nullptr, total_rows, cols, group_elems, fmt};
 }
 
-weights::Dense load_dense_matrix(const safetensors::Entry& e, int rows, int cols,
+weights::Dense load_dense_matrix(const checkpoint::TensorInfo& t, int rows, int cols,
                                  weights::DenseFormat fmt, cuda::Heap& heap,
                                  cuda::DeviceBuffer& stage, cuda::Uploader& uploader,
                                  Stream stream, int int4_group_elems = 128) {
-    const safetensors::Entry entries[1] = {e};
+    const checkpoint::TensorInfo* entries[1] = {&t};
     const int row_counts[1] = {rows};
     return load_stacked_dense(entries, row_counts, cols, fmt, heap, stage, uploader, stream,
                               int4_group_elems);
@@ -913,28 +932,17 @@ std::size_t codebook_quant_stage_bytes(int rows, int cols, weights::DenseFormat 
            math::align_up(s.scale_bytes, k_align_bytes);
 }
 
-weights::Dense load_codebook_to_host(const safetensors::Entry& e, int rows, int cols,
+weights::Dense load_codebook_to_host(const checkpoint::TensorInfo& t, int rows, int cols,
                                      weights::DenseFormat fmt, std::byte* host_data_dst,
                                      std::byte* host_scale_dst, void* dev_data_dst,
                                      void* dev_scale_dst, cuda::DeviceBuffer& stage,
                                      cuda::Uploader& uploader, Stream stream) {
-    check_shape(*e.tensor, {rows, cols});
-    const weights::Storage st = e->require_storage();
-    const bool is_bf16_storage = (st == weights::Storage::bf16);
-    const std::size_t elems = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+    check_checkpoint_shape(t, {rows, cols}, t.name);
+    validate_checkpoint_matrix_bytes(t, rows, cols, "dflash2");
     const std::size_t row_bf16_bytes = static_cast<std::size_t>(cols) * sizeof(uint16_t);
-    const std::size_t total_bf16_bytes = static_cast<std::size_t>(rows) * row_bf16_bytes;
-    if (is_bf16_storage) {
-        SEPPIA_CHECK(e->bytes == total_bf16_bytes, "dflash2: codebook byte size mismatch");
-    }
 
     if (fmt == weights::DenseFormat::bf16) {
-        if (is_bf16_storage) {
-            uploader.read_host(host_data_dst, e.file->mapped_file(), e->file_offset,
-                               total_bf16_bytes);
-        } else {
-            read_f32_as_bf16_into(e, reinterpret_cast<uint16_t*>(host_data_dst), elems);
-        }
+        copy_matrix_as_bf16_to_host(t, rows, cols, host_data_dst, uploader);
         return weights::Dense{dev_data_dst, nullptr, nullptr, nullptr, rows, cols, 0, fmt};
     }
 
@@ -958,10 +966,9 @@ weights::Dense load_codebook_to_host(const safetensors::Entry& e, int rows, int 
                      codebook_quant_stage_bytes(chunk_rows, cols, fmt) <= stage.bytes(),
                  "dflash2: staging buffer too small for host codebook chunk");
 
-    std::vector<uint16_t> converted_bf16;
-    if (!is_bf16_storage) {
-        converted_bf16.resize(elems);
-        read_f32_as_bf16_into(e, converted_bf16.data(), elems);
+    std::vector<uint16_t> host_bf16_chunk;
+    if (t.storage != weights::Storage::bf16) {
+        host_bf16_chunk.resize(static_cast<std::size_t>(chunk_rows) * static_cast<std::size_t>(cols));
     }
 
     auto* stage_base = static_cast<std::byte*>(stage.data());
@@ -975,15 +982,28 @@ weights::Dense load_codebook_to_host(const safetensors::Entry& e, int rows, int 
         void* chunk_q = stage_base + math::align_up(bf16_bytes, k_align_bytes);
         void* chunk_s = static_cast<std::byte*>(chunk_q) + math::align_up(q_bytes, k_align_bytes);
 
-        const cuda::UploadSlice slice =
-            is_bf16_storage
-                ? cuda::UploadSlice{e.file->mapped_file(),
-                                    e->file_offset +
-                                        static_cast<uint64_t>(row_off) * row_bf16_bytes,
-                                    bf16_bytes, chunk_bf16, nullptr}
-                : cuda::UploadSlice{nullptr, 0, bf16_bytes, chunk_bf16,
-                                    reinterpret_cast<const std::byte*>(converted_bf16.data()) +
-                                        static_cast<std::size_t>(row_off) * row_bf16_bytes};
+        cuda::UploadSlice slice{};
+        if (t.storage == weights::Storage::bf16) {
+            slice = cuda::UploadSlice{
+                t.mapped,
+                t.file_offset + static_cast<uint64_t>(row_off) * row_bf16_bytes,
+                bf16_bytes,
+                chunk_bf16,
+                t.mapped != nullptr
+                    ? nullptr
+                    : reinterpret_cast<const std::byte*>(t.data) +
+                          static_cast<std::size_t>(row_off) * row_bf16_bytes,
+            };
+        } else {
+            convert_checkpoint_rows_to_bf16(t, rows, cols, row_off, n, host_bf16_chunk.data());
+            slice = cuda::UploadSlice{
+                nullptr,
+                0,
+                bf16_bytes,
+                chunk_bf16,
+                reinterpret_cast<const std::byte*>(host_bf16_chunk.data()),
+            };
+        }
         uploader.upload(std::span<const cuda::UploadSlice>(&slice, 1), stream);
         quantize_dense_bf16(chunk_bf16, n, cols, fmt, 128, chunk_q, chunk_s, stream);
 
@@ -1001,30 +1021,30 @@ weights::Dense load_codebook_to_host(const safetensors::Entry& e, int rows, int 
                           fmt};
 }
 
-const __nv_bfloat16* load_bf16_tensor(const safetensors::Entry& e,
+const __nv_bfloat16* load_bf16_tensor(const checkpoint::TensorInfo& t,
                                       std::initializer_list<int64_t> want, cuda::Heap& heap,
                                       cuda::Uploader& uploader, Stream stream) {
-    check_shape(*e.tensor, want);
+    check_checkpoint_shape(t, want, t.name);
     std::size_t elems = 1;
     for (int64_t d : want) elems *= static_cast<std::size_t>(d);
+    SEPPIA_CHECK(elems > 0 && elems <= static_cast<std::size_t>(std::numeric_limits<int>::max()),
+                 "dflash2: invalid bf16 tensor element count");
     void* dst = heap.alloc(elems * sizeof(uint16_t), 256);
-    upload_tensor_as_bf16(e, dst, uploader, stream);
+    upload_matrix_as_bf16(t, 1, static_cast<int>(elems), dst, uploader, stream);
     return static_cast<const __nv_bfloat16*>(dst);
 }
 
 std::filesystem::path resolve_dflash2_path(const draft::Settings& settings,
                                            const std::filesystem::path& model_path) {
     if (settings.weights_path.has_value()) {
-        if (auto dir = resolve_checkpoint_dir(*settings.weights_path)) return *dir;
+        if (auto resolved = resolve_checkpoint_path(*settings.weights_path)) return *resolved;
         throw std::runtime_error("dflash2: invalid checkpoint path " +
-                                 settings.weights_path->string());
+                                 os::path_utf8(*settings.weights_path));
     }
     if (auto discovered = discover_checkpoint(model_path)) return *discovered;
-    if (is_dflash2_checkpoint(model_path)) {
-        if (auto dir = resolve_checkpoint_dir(model_path)) return *dir;
-    }
+    if (auto resolved = resolve_checkpoint_path(model_path)) return *resolved;
     throw std::runtime_error(
-        "dflash2: no DFlash2 checkpoint found; pass --drafter-path <dflash2-dir>");
+        "dflash2: no DFlash2 checkpoint found; pass --drafter-path <dflash2-dir-or-gguf>");
 }
 
 class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
@@ -1348,8 +1368,8 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
       c0_ratio_(k_default_c0_ratio),
       last_stream_(stream),
       vram_reserve_bytes_(settings.vram_reserve_bytes) {
-    const std::filesystem::path dir = resolve_dflash2_path(settings, model_path);
-    cfg_ = load_config(dir);
+    const std::filesystem::path checkpoint_path = resolve_dflash2_path(settings, model_path);
+    cfg_ = load_config(checkpoint_path);
     ring_slots_ = cfg_.effective_ring_slots(max_ctx_tokens);
     max_tokens_ = (settings.max_tokens_explicit || settings.max_tokens != 7)
                       ? std::clamp(settings.max_tokens, 1, cfg_.num_draft_tokens())
@@ -1439,7 +1459,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                                        static_cast<std::size_t>(cfg_.kv_dim()) * sizeof(uint16_t);
     kv_ring_bytes_ = static_cast<std::size_t>(cfg_.num_layers) * 2u * layer_kv_bytes;
 
-    safetensors::Bundle bundle(dir);
+    checkpoint::Bundle bundle(checkpoint_path);
     cuda::Uploader uploader;
 
     if (weight_format_ == weights::DenseFormat::int4 &&
@@ -1536,28 +1556,29 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
             ? weights::DenseFormat::fp8
             : weight_format_;
     fc_ = make_linear_desc(hidden, tap_cols, ctx_proj_fmt, &facts_, &paths_);
-    fc_.w = load_dense_matrix(require_tensor(bundle, "fc.weight"), hidden, tap_cols, ctx_proj_fmt,
-                              heap_, stage, uploader, stream);
+    fc_.w = load_dense_matrix(require_checkpoint_tensor(bundle, "fc.weight"), hidden, tap_cols,
+                              ctx_proj_fmt, heap_, stage, uploader, stream);
     hidden_norm_ = {
-        load_bf16_tensor(require_tensor(bundle, "hidden_norm.weight"), {hidden}, heap_, uploader,
-                         stream),
+        load_bf16_tensor(require_checkpoint_tensor(bundle, "hidden_norm.weight"), {hidden}, heap_,
+                         uploader, stream),
         cfg_.rms_norm_eps};
     final_norm_ = {
-        load_bf16_tensor(require_tensor(bundle, "norm.weight"), {hidden}, heap_, uploader, stream),
+        load_bf16_tensor(require_checkpoint_tensor(bundle, "norm.weight"), {hidden}, heap_,
+                         uploader, stream),
         cfg_.rms_norm_eps};
 
     selector_proj_ = make_linear_desc(cfg_.selector_rank, hidden, weight_format_, &facts_, &paths_);
     selector_proj_.w = load_dense_matrix(
-        require_tensor(bundle, "candidate_selector.hidden_projection.weight"), cfg_.selector_rank,
-        hidden, weight_format_, heap_, stage, uploader, stream);
-    const safetensors::Entry pred_entry =
-        require_tensor(bundle, "candidate_selector.predecessor_codebook");
-    const safetensors::Entry succ_entry =
-        require_tensor(bundle, "candidate_selector.successor_codebook");
+        require_checkpoint_tensor(bundle, "candidate_selector.hidden_projection.weight"),
+        cfg_.selector_rank, hidden, weight_format_, heap_, stage, uploader, stream);
+    const checkpoint::TensorInfo& pred_entry =
+        require_checkpoint_tensor(bundle, "candidate_selector.predecessor_codebook");
+    const checkpoint::TensorInfo& succ_entry =
+        require_checkpoint_tensor(bundle, "candidate_selector.successor_codebook");
     if (codebooks_on_host_) {
         std::byte* host_base = codebooks_host_.data();
         auto* dev_base = static_cast<std::byte*>(cb_dev_base);
-        auto load_cb = [&](const safetensors::Entry& entry, std::size_t data_off,
+        auto load_cb = [&](const checkpoint::TensorInfo& entry, std::size_t data_off,
                            std::size_t scale_off) {
             std::byte* s_host = cb_layout.scale_bytes > 0 ? (host_base + scale_off) : nullptr;
             void* s_dev = cb_layout.scale_bytes > 0 ? (dev_base + scale_off) : nullptr;
@@ -1624,26 +1645,27 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         const std::string pfx = "layers." + std::to_string(l) + ".";
 
         ly.input_norm = {
-            load_bf16_tensor(require_tensor(bundle, pfx + "input_layernorm.weight"), {hidden},
-                             heap_, uploader, stream),
-            cfg_.rms_norm_eps};
-        ly.post_attn_norm = {
-            load_bf16_tensor(require_tensor(bundle, pfx + "post_attention_layernorm.weight"),
+            load_bf16_tensor(require_checkpoint_tensor(bundle, pfx + "input_layernorm.weight"),
                              {hidden}, heap_, uploader, stream),
             cfg_.rms_norm_eps};
+        ly.post_attn_norm = {
+            load_bf16_tensor(
+                require_checkpoint_tensor(bundle, pfx + "post_attention_layernorm.weight"),
+                {hidden}, heap_, uploader, stream),
+            cfg_.rms_norm_eps};
         ly.q_norm = {
-            load_bf16_tensor(require_tensor(bundle, pfx + "self_attn.q_norm.weight"),
+            load_bf16_tensor(require_checkpoint_tensor(bundle, pfx + "self_attn.q_norm.weight"),
                              {cfg_.head_dim}, heap_, uploader, stream),
             cfg_.rms_norm_eps};
         ly.k_norm = {
-            load_bf16_tensor(require_tensor(bundle, pfx + "self_attn.k_norm.weight"),
+            load_bf16_tensor(require_checkpoint_tensor(bundle, pfx + "self_attn.k_norm.weight"),
                              {cfg_.head_dim}, heap_, uploader, stream),
             cfg_.rms_norm_eps};
 
-        const std::array<safetensors::Entry, 3> qkv_entries = {
-            require_tensor(bundle, pfx + "self_attn.q_proj.weight"),
-            require_tensor(bundle, pfx + "self_attn.k_proj.weight"),
-            require_tensor(bundle, pfx + "self_attn.v_proj.weight"),
+        const std::array<const checkpoint::TensorInfo*, 3> qkv_entries = {
+            &require_checkpoint_tensor(bundle, pfx + "self_attn.q_proj.weight"),
+            &require_checkpoint_tensor(bundle, pfx + "self_attn.k_proj.weight"),
+            &require_checkpoint_tensor(bundle, pfx + "self_attn.v_proj.weight"),
         };
         const std::array<int, 3> qkv_rows = {q_dim, kv_dim, kv_dim};
         ly.qkv_proj =
@@ -1655,43 +1677,43 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         ly.kv_proj.w = slice_dense_rows(ly.qkv_proj.w, q_dim, 2 * kv_dim);
 
         ly.o_proj = make_linear_desc(hidden, q_dim, heavy_fmt, &facts_, &paths_, heavy_grp);
-        ly.o_proj.w = load_dense_matrix(require_tensor(bundle, pfx + "self_attn.o_proj.weight"),
-                                        hidden, q_dim, heavy_fmt, heap_, stage, uploader, stream,
-                                        heavy_grp);
+        ly.o_proj.w = load_dense_matrix(
+            require_checkpoint_tensor(bundle, pfx + "self_attn.o_proj.weight"), hidden, q_dim,
+            heavy_fmt, heap_, stage, uploader, stream, heavy_grp);
 
-        const std::array<safetensors::Entry, 2> gu_entries = {
-            require_tensor(bundle, pfx + "mlp.gate_proj.weight"),
-            require_tensor(bundle, pfx + "mlp.up_proj.weight"),
+        const std::array<const checkpoint::TensorInfo*, 2> gu_entries = {
+            &require_checkpoint_tensor(bundle, pfx + "mlp.gate_proj.weight"),
+            &require_checkpoint_tensor(bundle, pfx + "mlp.up_proj.weight"),
         };
         const std::array<int, 2> gu_rows = {inter, inter};
         ly.mlp.fc1 = make_linear_desc(2 * inter, hidden, heavy_fmt, &facts_, &paths_, heavy_grp);
         ly.mlp.fc1.w = load_stacked_dense(gu_entries, gu_rows, hidden, heavy_fmt, heap_, stage,
                                           uploader, stream, heavy_grp);
         ly.mlp.fc2 = make_linear_desc(hidden, inter, heavy_fmt, &facts_, &paths_, heavy_grp);
-        ly.mlp.fc2.w = load_dense_matrix(require_tensor(bundle, pfx + "mlp.down_proj.weight"),
-                                         hidden, inter, heavy_fmt, heap_, stage, uploader, stream,
-                                         heavy_grp);
+        ly.mlp.fc2.w = load_dense_matrix(
+            require_checkpoint_tensor(bundle, pfx + "mlp.down_proj.weight"), hidden, inter,
+            heavy_fmt, heap_, stage, uploader, stream, heavy_grp);
         ly.mlp.act = nn::Activation::swiglu;
         ly.mlp.chunk_rows = k_ctx_chunk_rows;
 
         if (conv_taps > 0) {
             ly.attn_conv_base = load_bf16_tensor(
-                require_tensor(bundle, pfx + "attention_conv.base_kernel"), {2, conv_taps, hidden},
-                heap_, uploader, stream);
+                require_checkpoint_tensor(bundle, pfx + "attention_conv.base_kernel"),
+                {2, conv_taps, hidden}, heap_, uploader, stream);
             ly.attn_conv_proj =
                 make_linear_desc(conv_proj_out, hidden, weight_format_, &facts_, &paths_);
             ly.attn_conv_proj.w = load_dense_matrix(
-                require_tensor(bundle, pfx + "attention_conv.kernel_projection.weight"),
+                require_checkpoint_tensor(bundle, pfx + "attention_conv.kernel_projection.weight"),
                 conv_proj_out, hidden, weight_format_, heap_, stage, uploader, stream);
 
-            ly.mlp_conv_base =
-                load_bf16_tensor(require_tensor(bundle, pfx + "mlp_conv.base_kernel"),
-                                 {2, conv_taps, hidden}, heap_, uploader, stream);
+            ly.mlp_conv_base = load_bf16_tensor(
+                require_checkpoint_tensor(bundle, pfx + "mlp_conv.base_kernel"),
+                {2, conv_taps, hidden}, heap_, uploader, stream);
             ly.mlp_conv_proj =
                 make_linear_desc(conv_proj_out, hidden, weight_format_, &facts_, &paths_);
             ly.mlp_conv_proj.w = load_dense_matrix(
-                require_tensor(bundle, pfx + "mlp_conv.kernel_projection.weight"), conv_proj_out,
-                hidden, weight_format_, heap_, stage, uploader, stream);
+                require_checkpoint_tensor(bundle, pfx + "mlp_conv.kernel_projection.weight"),
+                conv_proj_out, hidden, weight_format_, heap_, stage, uploader, stream);
         }
 
         const std::size_t off = static_cast<std::size_t>(l) * 2u * layer_kv_bytes;
@@ -1712,6 +1734,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     cuda::sync_setup(stream);
 
     uint64_t fp = math::fnv1a64("seppia.draft.dflash2.v1");
+    fp = math::hash_combine(fp, static_cast<uint64_t>(bundle.container()));
     fp = math::hash_combine(fp, static_cast<uint64_t>(cfg_.num_layers));
     fp = math::hash_combine(fp, static_cast<uint64_t>(cfg_.hidden_size));
     fp = math::hash_combine(fp, static_cast<uint64_t>(cfg_.block_size));
@@ -1748,10 +1771,13 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     const std::string_view wf_name = weights::name_of(weight_format_);
     const std::string_view hf_name = weights::name_of(heavy_fmt);
     const std::string_view cf_name = weights::name_of(ctx_proj_fmt);
+    const std::string_view source_name =
+        bundle.container() == weights::Container::gguf ? "gguf" : "safetensors";
     std::snprintf(msg, sizeof(msg),
-                  "dflash2: loaded %d layers, block=%d, ring=%d, format=%.*s "
+                  "dflash2: loaded source=%.*s, %d layers, block=%d, ring=%d, format=%.*s "
                   "(proj=%.*s, ctx=%.*s), codebooks=%s(%.1f MiB), "
                   "draft_ws=%.2f MiB, commit_ws=%.2f MiB, scratch=%.2f MiB, heap=%.1f MiB%s",
+                  static_cast<int>(source_name.size()), source_name.data(),
                   cfg_.num_layers, cfg_.block_size, ring_slots_,
                   static_cast<int>(wf_name.size()), wf_name.data(),
                   static_cast<int>(hf_name.size()), hf_name.data(),
