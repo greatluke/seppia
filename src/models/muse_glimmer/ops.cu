@@ -62,38 +62,72 @@ fused_residual_post_norm_kernel(const __nv_bfloat16* __restrict__ src,
     const __nv_bfloat16* srow = src + base;
     const __nv_bfloat16* xrow = x_in + base;
     __nv_bfloat16* orow = x_out + base;
+    const int nvec = cols >> 2;
 
     float ss = 0.0f;
-    for (int c = tid; c < cols; c += k_fused_norm_threads) {
-        const float v = __bfloat162float(srow[c]);
-        ss = fmaf(v, v, ss);
+    for (int g = tid; g < nvec; g += k_fused_norm_threads) {
+        const std::size_t c = static_cast<std::size_t>(g) * 4u;
+        const uint2 raw = *reinterpret_cast<const uint2*>(srow + c);
+        const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+        const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+        ss = fmaf(a.x, a.x, ss);
+        ss = fmaf(a.y, a.y, ss);
+        ss = fmaf(b.x, b.x, ss);
+        ss = fmaf(b.y, b.y, ss);
     }
     const float inv = rsqrtf(block_sum(ss, red) / static_cast<float>(cols) + post_eps);
-    for (int c = tid; c < cols; c += k_fused_norm_threads) {
-        const float v = __bfloat162float(srow[c]);
-        const float w = post_w[c];
-        const __nv_bfloat16 p = __float2bfloat16_rn(v * inv * w);
-        const __nv_bfloat16 xn = __float2bfloat16_rn(__bfloat162float(xrow[c]) +
-                                                     __bfloat162float(p));
-        orow[c] = xn;
-        sx[c] = xn;
+
+    for (int g = tid; g < nvec; g += k_fused_norm_threads) {
+        const std::size_t c = static_cast<std::size_t>(g) * 4u;
+        const uint2 sraw = *reinterpret_cast<const uint2*>(srow + c);
+        const uint2 xraw = *reinterpret_cast<const uint2*>(xrow + c);
+        const float2 sa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sraw.x));
+        const float2 sb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sraw.y));
+        const float2 xa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xraw.x));
+        const float2 xb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xraw.y));
+        const float4 w4 = *reinterpret_cast<const float4*>(post_w + c);
+        const __nv_bfloat162 pb0 = __floats2bfloat162_rn(sa.x * inv * w4.x, sa.y * inv * w4.y);
+        const __nv_bfloat162 pb1 = __floats2bfloat162_rn(sb.x * inv * w4.z, sb.y * inv * w4.w);
+        const float2 pbf0 = __bfloat1622float2(pb0);
+        const float2 pbf1 = __bfloat1622float2(pb1);
+        const __nv_bfloat162 xb0 = __floats2bfloat162_rn(xa.x + pbf0.x, xa.y + pbf0.y);
+        const __nv_bfloat162 xb1 = __floats2bfloat162_rn(xb.x + pbf1.x, xb.y + pbf1.y);
+        auto* const dst2 = reinterpret_cast<__nv_bfloat162*>(orow + c);
+        dst2[0] = xb0;
+        dst2[1] = xb1;
+        auto* const sx2 = reinterpret_cast<__nv_bfloat162*>(sx + c);
+        sx2[0] = xb0;
+        sx2[1] = xb1;
     }
     __syncthreads();
     if (next_w == nullptr) return;
+    const __nv_bfloat162* sx2 = reinterpret_cast<const __nv_bfloat162*>(sx);
     float ss2 = 0.0f;
-    for (int c = tid; c < cols; c += k_fused_norm_threads) {
-        const float v = __bfloat162float(sx[c]);
-        ss2 = fmaf(v, v, ss2);
+    for (int g = tid; g < nvec; g += k_fused_norm_threads) {
+        const std::size_t c = static_cast<std::size_t>(g) * 4u;
+        const float2 a = __bfloat1622float2(sx2[c >> 1]);
+        const float2 b = __bfloat1622float2(sx2[(c >> 1) + 1]);
+        ss2 = fmaf(a.x, a.x, ss2);
+        ss2 = fmaf(a.y, a.y, ss2);
+        ss2 = fmaf(b.x, b.x, ss2);
+        ss2 = fmaf(b.y, b.y, ss2);
     }
     const float inv2 = rsqrtf(block_sum(ss2, red) / static_cast<float>(cols) + next_eps);
     __nv_bfloat16* nrow = next_out + base;
-    for (int c = tid; c < cols; c += k_fused_norm_threads) {
-        const float v = __bfloat162float(sx[c]);
-        const float w = next_w[c];
-        nrow[c] = __float2bfloat16_rn(v * inv2 * w);
+    for (int g = tid; g < nvec; g += k_fused_norm_threads) {
+        const std::size_t c = static_cast<std::size_t>(g) * 4u;
+        const float2 a = __bfloat1622float2(sx2[c >> 1]);
+        const float2 b = __bfloat1622float2(sx2[(c >> 1) + 1]);
+        const float4 w4 = *reinterpret_cast<const float4*>(next_w + c);
+        const __nv_bfloat162 o0 =
+            __floats2bfloat162_rn(a.x * inv2 * w4.x, a.y * inv2 * w4.y);
+        const __nv_bfloat162 o1 =
+            __floats2bfloat162_rn(b.x * inv2 * w4.z, b.y * inv2 * w4.w);
+        auto* const dst2 = reinterpret_cast<__nv_bfloat162*>(nrow + c);
+        dst2[0] = o0;
+        dst2[1] = o1;
     }
 }
-
 }  // namespace
 
 void scale_softcap_logits_f32(float* logits, int rows, int vocab, float multiplier,
