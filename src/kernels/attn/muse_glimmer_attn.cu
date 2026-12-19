@@ -32,7 +32,8 @@ inline constexpr float k_inv_sqrt_head_dim = 0.08838834764831845f;
 __device__ __forceinline__ void prep_head(const uint16_t* __restrict__ src,
                                           uint16_t* __restrict__ dst, float factor,
                                           bool use_rope, const float* __restrict__ s_cos,
-                                          const float* __restrict__ s_sin, int lane, float eps) {
+                                          const float* __restrict__ s_sin, int lane, float eps,
+                                          uint16_t* __restrict__ alt_dst = nullptr) {
     float x[4];
     detail::load_bf16x4(src + 4 * lane, x);
     float ss = x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3];
@@ -50,7 +51,8 @@ __device__ __forceinline__ void prep_head(const uint16_t* __restrict__ src,
             x[e] = (lane < 16) ? fmaf(x[e], c, -partner * s) : fmaf(x[e], c, partner * s);
         }
     }
-    detail::store_bf16x4(dst + 4 * lane, x);
+    if (dst != nullptr) detail::store_bf16x4(dst + 4 * lane, x);
+    if (alt_dst != nullptr) detail::store_bf16x4(alt_dst + 4 * lane, x);
 }
 
 __global__ void __launch_bounds__(k_prep_threads, 2) muse_glimmer_prep_kernel(
@@ -59,9 +61,22 @@ __global__ void __launch_bounds__(k_prep_threads, 2) muse_glimmer_prep_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int token = static_cast<int>(blockIdx.x);
+    const int q_rs =
+        args.q_row_stride > 0 ? args.q_row_stride : k_q_heads * k_head_dim;
+    const int k_rs = args.k_row_stride > 0 ? args.k_row_stride : k_kv_heads * k_head_dim;
+    const int v_rs = args.v_row_stride > 0 ? args.v_row_stride : k_kv_heads * k_head_dim;
     const int64_t pos0 =
         args.pos0_dev != nullptr ? static_cast<int64_t>(*args.pos0_dev) : args.pos0;
     const int64_t pos = pos0 + token;
+    const bool write_cache = args.k_cache != nullptr || args.v_cache != nullptr;
+    int64_t slot = pos;
+    if (write_cache) {
+        if (args.ring_cache) slot = pos % args.cache_capacity_tokens;
+        if (args.block_table != nullptr) {
+            const int64_t page = __ldg(args.block_table + (slot >> 4));
+            slot = (page << 4) | (slot & 15);
+        }
+    }
 
     __shared__ float s_cos[64];
     __shared__ float s_sin[64];
@@ -77,23 +92,47 @@ __global__ void __launch_bounds__(k_prep_threads, 2) muse_glimmer_prep_kernel(
     }
 
     if (tid < 64) {
-        const std::size_t row = static_cast<std::size_t>(token) * k_kv_heads * k_head_dim;
-        const auto* const src = reinterpret_cast<const uint2*>(args.v + row);
-        auto* const dst = reinterpret_cast<uint2*>(args.v_out + row);
-        dst[tid] = src[tid];
+        const std::size_t src_row =
+            static_cast<std::size_t>(token) * static_cast<std::size_t>(v_rs);
+        const auto* const src = reinterpret_cast<const uint2*>(args.v + src_row);
+        if (args.v_out != nullptr) {
+            const std::size_t dst_row = static_cast<std::size_t>(token) * k_kv_heads * k_head_dim;
+            auto* const dst = reinterpret_cast<uint2*>(args.v_out + dst_row);
+            dst[tid] = src[tid];
+        }
+        if (args.v_cache != nullptr) {
+            const std::size_t cache_row =
+                static_cast<std::size_t>(slot) * k_kv_heads * k_head_dim;
+            auto* const dst = reinterpret_cast<uint2*>(args.v_cache + cache_row);
+            dst[tid] = src[tid];
+        }
     }
 
     if (warp < k_kv_heads) {
-        const std::size_t off =
-            (static_cast<std::size_t>(token) * k_kv_heads + warp) * k_head_dim;
-        prep_head(args.k + off, args.k_out + off, 1.0f, args.use_rope, s_cos, s_sin, lane,
-                  args.rms_norm_eps);
+        const std::size_t src_off = static_cast<std::size_t>(token) *
+                                        static_cast<std::size_t>(k_rs) +
+                                    static_cast<std::size_t>(warp) * k_head_dim;
+        uint16_t* const k_cache_dst =
+            args.k_cache != nullptr
+                ? args.k_cache +
+                      (static_cast<std::size_t>(slot) * k_kv_heads + warp) * k_head_dim
+                : nullptr;
+        uint16_t* const k_out_dst =
+            args.k_out != nullptr
+                ? args.k_out + (static_cast<std::size_t>(token) * k_kv_heads + warp) * k_head_dim
+                : nullptr;
+        prep_head(args.k + src_off, k_out_dst, 1.0f, args.use_rope, s_cos, s_sin, lane,
+                  args.rms_norm_eps, k_cache_dst);
     }
 
     for (int head = warp; head < k_q_heads; head += k_prep_warps) {
-        const std::size_t off = (static_cast<std::size_t>(token) * k_q_heads + head) * k_head_dim;
-        prep_head(args.q + off, args.q_out + off, args.qk_scale_factor, args.use_rope, s_cos,
-                  s_sin, lane, args.rms_norm_eps);
+        const std::size_t dst_off =
+            (static_cast<std::size_t>(token) * k_q_heads + head) * k_head_dim;
+        const std::size_t src_off = static_cast<std::size_t>(token) *
+                                        static_cast<std::size_t>(q_rs) +
+                                    static_cast<std::size_t>(head) * k_head_dim;
+        prep_head(args.q + src_off, args.q_out + dst_off, args.qk_scale_factor, args.use_rope,
+                  s_cos, s_sin, lane, args.rms_norm_eps);
     }
 }
 
@@ -178,6 +217,8 @@ __global__ void __launch_bounds__(k_attn_threads, 2) muse_glimmer_attn_kernel(
     const int split = static_cast<int>(blockIdx.z);
     const int splits = args.splits;
     const int tokens = args.tokens;
+    const int64_t pos0_k =
+        args.pos0_dev != nullptr ? static_cast<int64_t>(*args.pos0_dev) : args.pos0;
 
     const int head0 = kv_head * k_gqa + warp * k_heads_per_warp;
     const int head1 = head0 + 1;
@@ -189,9 +230,7 @@ __global__ void __launch_bounds__(k_attn_threads, 2) muse_glimmer_attn_kernel(
     detail::load_bf16x4(
         args.q + (static_cast<std::size_t>(token) * k_q_heads + head1) * k_head_dim + 4 * lane, q1);
 
-    const int64_t pos0 =
-        args.pos0_dev != nullptr ? static_cast<int64_t>(*args.pos0_dev) : args.pos0;
-    const int64_t p = pos0 + token;
+    const int64_t p = pos0_k + token;
     const int64_t low =
         args.window > 0 ? max(static_cast<int64_t>(0), p - static_cast<int64_t>(args.window) + 1)
                         : 0;
@@ -230,7 +269,7 @@ __global__ void __launch_bounds__(k_attn_threads, 2) muse_glimmer_attn_kernel(
             const int64_t key_pos = tile_start + j;
             const uint16_t* k_src;
             const uint16_t* v_src;
-            if (key_pos < pos0) {
+            if (args.new_in_cache || key_pos < pos0_k) {
                 const int64_t slot = cache_slot(args, key_pos);
                 const std::size_t off =
                     (static_cast<std::size_t>(slot) * k_kv_heads + kv_head) * k_head_dim +
@@ -238,7 +277,7 @@ __global__ void __launch_bounds__(k_attn_threads, 2) muse_glimmer_attn_kernel(
                 k_src = args.k_cache + off;
                 v_src = args.v_cache + off;
             } else {
-                const int idx = static_cast<int>(key_pos - pos0);
+                const int idx = static_cast<int>(key_pos - pos0_k);
                 const std::size_t off =
                     (static_cast<std::size_t>(idx) * k_kv_heads + kv_head) * k_head_dim +
                     dchunk * 8;
@@ -383,8 +422,20 @@ void muse_glimmer_prep(const MuseGlimmerPrep& args, Stream stream) {
     SEPPIA_CHECK(args.pos0 >= 0, "muse_glimmer_prep: pos0 must be >= 0");
     SEPPIA_CHECK(args.q != nullptr && args.k != nullptr && args.v != nullptr,
                  "muse_glimmer_prep: null input");
-    SEPPIA_CHECK(args.q_out != nullptr && args.k_out != nullptr && args.v_out != nullptr,
-                 "muse_glimmer_prep: null output");
+    SEPPIA_CHECK(args.q_out != nullptr, "muse_glimmer_prep: null q output");
+    SEPPIA_CHECK(args.k_out != nullptr || args.k_cache != nullptr,
+                 "muse_glimmer_prep: missing k output");
+    SEPPIA_CHECK(args.v_out != nullptr || args.v_cache != nullptr,
+                 "muse_glimmer_prep: missing v output");
+    if (args.k_cache != nullptr || args.v_cache != nullptr) {
+        SEPPIA_CHECK(args.k_cache != nullptr && args.v_cache != nullptr &&
+                         args.cache_capacity_tokens > 0,
+                     "muse_glimmer_prep: invalid cache arguments");
+    }
+    if (args.block_table != nullptr && args.ring_cache) {
+        SEPPIA_CHECK((args.cache_capacity_tokens % k_muse_glimmer_page_tokens) == 0,
+                     "muse_glimmer_prep: paged ring capacity must be a multiple of page tokens");
+    }
     SEPPIA_CHECK(!args.use_rope || args.rope_theta > 0.0f,
                  "muse_glimmer_prep: rope_theta must be > 0");
     SEPPIA_CHECK(args.rms_norm_eps > 0.0f, "muse_glimmer_prep: rms_norm_eps must be > 0");
@@ -436,7 +487,7 @@ void muse_glimmer_attn(const MuseGlimmerAttn& args, Stream stream) {
     SEPPIA_CHECK(args.q != nullptr && args.k_new != nullptr && args.v_new != nullptr &&
                      args.out != nullptr,
                  "muse_glimmer_attn: null activation");
-    SEPPIA_CHECK(args.pos0 == 0 ||
+    SEPPIA_CHECK((args.pos0 == 0 && !args.new_in_cache) ||
                      (args.k_cache != nullptr && args.v_cache != nullptr),
                  "muse_glimmer_attn: null cache");
     SEPPIA_CHECK(args.splits >= 1, "muse_glimmer_attn: splits must be >= 1");

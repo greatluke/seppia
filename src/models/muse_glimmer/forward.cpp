@@ -67,9 +67,15 @@ void MuseGlimmerRuntime::forward_tokens(nn::Ctx& c, int m, std::int64_t pos0, bo
         nn::Tensor<__nv_bfloat16> k{};
         nn::Tensor<__nv_bfloat16> v{};
         nn::Tensor<__nv_bfloat16> gate{};
+        const __nv_bfloat16* q_in = nullptr;
+        const __nv_bfloat16* k_in = nullptr;
+        const __nv_bfloat16* v_in = nullptr;
+        const __nv_bfloat16* gate_in = nullptr;
+        int qkv_in_stride = 0;
+        int gate_row_stride = 0;
+        const int qkv_rows = 2 * q_dim + 2 * kv_dim;
         if (qkv_q8 && m == 1 && lp.qkv_fused.w.data != nullptr &&
             kernels::dense::can_prepare_q8_1(lp.qkv_fused.w, 1)) {
-            const int qkv_rows = 2 * q_dim + 2 * kv_dim;
             auto fused_out = c.alloc<__nv_bfloat16>(1, qkv_rows);
             kernels::dense::prepare_q8_1(
                 h.data, 1, hidden, kernels::dense::q8_1_needs_sum(lp.q.w.format), stream, 0);
@@ -80,6 +86,27 @@ void MuseGlimmerRuntime::forward_tokens(nn::Ctx& c, int m, std::int64_t pos0, bo
             k = nn::Tensor<__nv_bfloat16>{fused_out.data + q_dim, 1, kv_dim};
             v = nn::Tensor<__nv_bfloat16>{fused_out.data + q_dim + kv_dim, 1, kv_dim};
             gate = nn::Tensor<__nv_bfloat16>{fused_out.data + q_dim + 2 * kv_dim, 1, q_dim};
+            q_in = q.data;
+            k_in = k.data;
+            v_in = v.data;
+            gate_in = gate.data;
+        } else if (qkv_q8 && m > 1 && lp.qkv_fused.w.data != nullptr &&
+                   kernels::dense::can_prepare_q8_1(lp.qkv_fused.w, m)) {
+            auto fused_out = c.alloc<__nv_bfloat16>(m, qkv_rows);
+            kernels::dense::prepare_q8_1(
+                h.data, m, hidden, kernels::dense::q8_1_needs_sum(lp.q.w.format), stream, 0);
+            kernels::dense::gemv_bf16_prepared(h.data, m, hidden, lp.qkv_fused.w, fused_out.data,
+                                               cfg_.facts, cfg_.profile.precision.paths, stream,
+                                               0);
+            q = c.alloc<__nv_bfloat16>(m, q_dim);
+            k = c.alloc<__nv_bfloat16>(m, kv_dim);
+            v = c.alloc<__nv_bfloat16>(m, kv_dim);
+            q_in = fused_out.data;
+            k_in = fused_out.data + q_dim;
+            v_in = fused_out.data + q_dim + kv_dim;
+            gate_in = fused_out.data + q_dim + 2 * kv_dim;
+            qkv_in_stride = qkv_rows;
+            gate_row_stride = qkv_rows;
         } else {
             q = c.alloc<__nv_bfloat16>(m, q_dim);
             k = c.alloc<__nv_bfloat16>(m, kv_dim);
@@ -103,20 +130,34 @@ void MuseGlimmerRuntime::forward_tokens(nn::Ctx& c, int m, std::int64_t pos0, bo
                 lp.v.forward(c, h, v);
                 lp.gate.forward(c, h, gate);
             }
+            q_in = q.data;
+            k_in = k.data;
+            v_in = v.data;
+            gate_in = gate.data;
         }
 
         auto attn_out = c.alloc<__nv_bfloat16>(m, q_dim);
         if (!measuring) {
+            const bool full = lp.full_attention;
+            const bool paged_global = full && state_->paged;
             kernels::attn::MuseGlimmerPrep prep{};
-            prep.q = reinterpret_cast<const std::uint16_t*>(q.data);
-            prep.k = reinterpret_cast<const std::uint16_t*>(k.data);
-            prep.v = reinterpret_cast<const std::uint16_t*>(v.data);
+            prep.q = reinterpret_cast<const std::uint16_t*>(q_in);
+            prep.k = reinterpret_cast<const std::uint16_t*>(k_in);
+            prep.v = reinterpret_cast<const std::uint16_t*>(v_in);
             prep.q_out = reinterpret_cast<std::uint16_t*>(q.data);
-            prep.k_out = reinterpret_cast<std::uint16_t*>(k.data);
-            prep.v_out = reinterpret_cast<std::uint16_t*>(v.data);
+            prep.k_out = nullptr;
+            prep.v_out = nullptr;
+            prep.k_cache = k_cache_ptr(l);
+            prep.v_cache = v_cache_ptr(l);
+            prep.cache_capacity_tokens = full ? state_->max_ctx : state_->window;
+            prep.ring_cache = !full;
+            prep.block_table = paged_global ? state_->dev_block_table : nullptr;
             prep.tokens = m;
             prep.pos0 = pos0;
             prep.pos0_dev = pos0_dev;
+            prep.q_row_stride = qkv_in_stride;
+            prep.k_row_stride = qkv_in_stride;
+            prep.v_row_stride = qkv_in_stride;
             prep.use_rope = lp.use_rope;
             prep.rope_theta = model_.rope_theta;
             prep.qk_scale_factor = model_.qk_scale_factor;
@@ -143,10 +184,9 @@ void MuseGlimmerRuntime::forward_tokens(nn::Ctx& c, int m, std::int64_t pos0, bo
             attn.v_new = reinterpret_cast<const std::uint16_t*>(v.data);
             attn.k_cache = k_cache_ptr(l);
             attn.v_cache = v_cache_ptr(l);
-            attn.gate = reinterpret_cast<const std::uint16_t*>(gate.data);
+            attn.gate = reinterpret_cast<const std::uint16_t*>(gate_in);
+            attn.gate_row_stride = gate_row_stride;
             attn.out = reinterpret_cast<std::uint16_t*>(attn_out.data);
-            const bool full = lp.full_attention;
-            const bool paged_global = full && state_->paged;
             attn.tokens = m;
             attn.pos0 = pos0;
             attn.pos0_dev = pos0_dev;
@@ -159,21 +199,8 @@ void MuseGlimmerRuntime::forward_tokens(nn::Ctx& c, int m, std::int64_t pos0, bo
             attn.splits = splits;
             attn.scratch = need_scratch > 0 ? state_->attn_scratch.data() : nullptr;
             attn.scratch_bytes = need_scratch > 0 ? state_->attn_scratch_bytes : 0;
+            attn.new_in_cache = true;
             kernels::attn::muse_glimmer_attn(attn, stream);
-
-            kernels::attn::MuseGlimmerPackKv pack{};
-            pack.k = reinterpret_cast<const std::uint16_t*>(k.data);
-            pack.v = reinterpret_cast<const std::uint16_t*>(v.data);
-            pack.k_cache = k_cache_ptr(l);
-            pack.v_cache = v_cache_ptr(l);
-            pack.tokens = m;
-            pack.pos0 = pos0;
-            pack.pos0_dev = pos0_dev;
-            pack.cache_capacity_tokens = full ? state_->max_ctx : state_->window;
-            pack.ring_cache = !full;
-            pack.block_table = paged_global ? state_->dev_block_table : nullptr;
-            pack.max_pages = paged_global ? state_->max_pages_per_slot : 0;
-            kernels::attn::muse_glimmer_pack_kv(pack, stream);
         }
 
         auto o = c.alloc<__nv_bfloat16>(m, hidden);
