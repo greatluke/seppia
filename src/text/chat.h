@@ -35,6 +35,7 @@ enum class EffortPolicy : uint8_t {
     passthrough = 0,
     quantized_four_tier,
     three_tier_lhm,
+    four_tier_lmhx,
 };
 
 enum class ToolFraming : uint8_t {
@@ -102,6 +103,9 @@ struct ChatDialect {
     ToolFraming tool_framing = ToolFraming::structured_channel;
     std::string_view tool_args_sep{};
     std::string_view tool_call_id_sep{};
+    bool prefer_fallback_template = false;
+    std::string_view message_body_token{};
+    std::string_view reasoning_recipient{};
 };
 
 static_assert(std::is_trivially_copyable_v<ChatDialect>);
@@ -270,6 +274,7 @@ class StreamParser {
     std::string detok_push(int32_t token);
     std::string detok_flush();
     void begin_body(Kind kind);
+    void begin_header();
     void end_body(std::vector<Delta>& out);
     void end_text(std::vector<Delta>& out);
     void route(std::string_view text, std::vector<Delta>& out);
