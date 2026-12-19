@@ -223,6 +223,11 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
     gpu::ModelFootprint fp = probe_standard_footprint(
         in.model_path, cfg, in.profile, in.loras, in.vision_path, in.ple_path, in.drafter_path,
         in.has_drafter, in.use_pruned_unembed);
+    constexpr std::size_t k_drafter_workspace_bytes = std::size_t{64} << 20;
+    if (in.has_drafter && in.drafter_path.has_value() && !in.drafter_path->empty() &&
+        fp.drafter_bytes > 0) {
+        fp.drafter_bytes += k_drafter_workspace_bytes;
+    }
     fp.supports_nvme_experts = false;
     // The current text-only runtime keeps the embedding table on-device and keeps the
     // raw GGUF quant blocks (no FP8 repack or pruned-unembed reserve).

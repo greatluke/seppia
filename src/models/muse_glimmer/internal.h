@@ -25,6 +25,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -99,6 +100,14 @@ struct State {
     cuda::Arena attn_scratch;
     std::size_t attn_scratch_bytes = 0;
 
+    cuda::Arena taps_arena;
+    uint16_t* dev_taps = nullptr;
+    int taps_capacity_rows = 0;
+    int taps_capacity_slots = 0;
+
+    cuda::DeviceBuffer spec_logits;
+    float* dev_spec_logits = nullptr;
+
     models::Sampler sampler;
     bool batch_pool_initialized = false;
 };
@@ -122,6 +131,8 @@ class MuseGlimmerRuntime final : public ModelRuntime {
     uint64_t model_hash() const noexcept override { return weights_->hash; }
     std::string_view family_name() const noexcept override { return "muse_glimmer"; }
     std::string_view default_model_id() const noexcept override { return k_default_model_id; }
+    draft::Kind default_drafter_kind() const noexcept override { return draft::Kind::none; }
+    draft::Kind drafter_kind_for_path(const std::filesystem::path& path) const override;
     int vocab_size() const noexcept override { return model_.vocab_size; }
     int logits_row_stride() const noexcept override { return model_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return state_->max_ctx; }
@@ -133,8 +144,8 @@ class MuseGlimmerRuntime final : public ModelRuntime {
     bool has_width(int m) const noexcept override { return m == 1; }
     std::span<const int> verify_widths() const noexcept override { return verify_widths_; }
 
-    draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
-    void bind_drafter(draft::Drafter* drafter) override { drafter_ = drafter; }
+    draft::SharedWeights shared_drafter_weights() const noexcept override;
+    void bind_drafter(draft::Drafter* drafter) override;
     BatchSpec batch_spec() const noexcept override;
     void init_batch_pool(const PoolConfig& cfg) override;
     int grow_kv_pages(int target_pages) override;
@@ -156,6 +167,7 @@ class MuseGlimmerRuntime final : public ModelRuntime {
     const float* decode_logits(int32_t token, int position) override;
     PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;
     bool supports_logprobs() const noexcept override { return true; }
+    bool supports_paged_solo_spec() const noexcept override { return true; }
     SpecStats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                               const Sampling& sampling, std::span<const int32_t> stop_ids,
                               draft::Drafter& drafter,
@@ -167,8 +179,20 @@ class MuseGlimmerRuntime final : public ModelRuntime {
     KvMemoryStats kv_memory_stats() const noexcept override;
 
   private:
-    void forward_tokens(nn::Ctx& c, int m, std::int64_t pos0, bool want_logits);
-    void run_chunk(std::span<const int32_t> tokens, int start_pos, bool want_logits);
+    void forward_tokens(nn::Ctx& c, int m, std::int64_t pos0, bool want_logits,
+                        uint16_t* taps_out = nullptr, float* logits_out = nullptr,
+                        int logits_rows = 0);
+    void run_chunk(std::span<const int32_t> tokens, int start_pos, bool want_logits,
+                   uint16_t* taps_out = nullptr, float* logits_out = nullptr,
+                   int logits_rows = 0);
+    void run_prefill_chunk(std::span<const int32_t> tokens, int start_pos, bool want_logits,
+                           bool record_taps, draft::Drafter* active_drafter);
+    void ensure_taps_capacity(int rows, int slots);
+    int tap_row_elems() const noexcept { return (num_taps_ > 0 ? num_taps_ : 1) * k_hidden; }
+    bool captures_taps() const noexcept { return num_taps_ > 0 || wants_final_h_; }
+    uint16_t* tap_destination() const noexcept {
+        return captures_taps() ? state_->dev_taps : nullptr;
+    }
     void ensure_block_table_capacity(int pages);
     void update_block_table_entry(int logical_page, int32_t physical_page);
     std::uint16_t* k_cache_ptr(int layer) const noexcept;
@@ -181,6 +205,9 @@ class MuseGlimmerRuntime final : public ModelRuntime {
     std::unique_ptr<Weights> weights_;
     std::unique_ptr<State> state_;
     draft::Drafter* drafter_ = nullptr;
+    std::vector<int> tap_slot_;
+    int num_taps_ = 0;
+    bool wants_final_h_ = false;
     std::vector<int> verify_widths_{1};
     int last_input_pos_ = 0;
     int last_input_m_ = 0;

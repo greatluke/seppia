@@ -13,13 +13,18 @@
 
 namespace seppia::models::muse_glimmer {
 
-void MuseGlimmerRuntime::forward_tokens(nn::Ctx& c, int m, std::int64_t pos0, bool want_logits) {
+void MuseGlimmerRuntime::forward_tokens(nn::Ctx& c, int m, std::int64_t pos0, bool want_logits,
+                                        uint16_t* taps_out, float* logits_out, int logits_rows) {
     if (m <= 0) return;
     const Stream stream = c.stream;
     const bool measuring = c.is_measuring();
     const int hidden = k_hidden;
     const int q_dim = k_q_heads * k_head_dim;
     const int kv_dim = k_kv_heads * k_head_dim;
+    const bool all_logits = want_logits && logits_rows > 1;
+    if (all_logits && logits_rows != m) {
+        throw std::invalid_argument("muse_glimmer: logits_rows must equal token count");
+    }
 
     auto x = c.alloc<__nv_bfloat16>(m, hidden);
     weights_->embed.forward(c, state_->dev_tokens, m, x);
@@ -134,32 +139,71 @@ void MuseGlimmerRuntime::forward_tokens(nn::Ctx& c, int m, std::int64_t pos0, bo
             kernels::norm::add_inplace(x.data, post_ffw.data,
                                        static_cast<std::size_t>(m) * hidden, stream);
         }
+        if (!measuring && taps_out != nullptr) {
+            const int slot = static_cast<std::size_t>(l) < tap_slot_.size()
+                                 ? tap_slot_[static_cast<std::size_t>(l)]
+                                 : -1;
+            if (slot >= 0) {
+                const std::size_t row_bytes = static_cast<std::size_t>(hidden) * sizeof(uint16_t);
+                const std::size_t dst_stride =
+                    static_cast<std::size_t>(tap_row_elems()) * sizeof(uint16_t);
+                CUDA_CHECK(cudaMemcpy2DAsync(
+                    reinterpret_cast<std::byte*>(taps_out) +
+                        static_cast<std::size_t>(slot) * row_bytes,
+                    dst_stride, x.data, row_bytes, row_bytes, static_cast<std::size_t>(m),
+                    cudaMemcpyDeviceToDevice, stream));
+            }
+        }
+    }
+
+    if (!measuring && taps_out != nullptr && wants_final_h_ && num_taps_ == 0) {
+        CUDA_CHECK(cudaMemcpyAsync(taps_out, x.data,
+                                   static_cast<std::size_t>(m) * hidden * sizeof(uint16_t),
+                                   cudaMemcpyDeviceToDevice, stream));
     }
 
     if (want_logits) {
         auto head_scope = c.scope();
-        auto normed = c.alloc<__nv_bfloat16>(1, hidden);
-        if (!measuring) {
-            const __nv_bfloat16* last = x.data + static_cast<std::size_t>(m - 1) * hidden;
-            kernels::norm::rms_norm(last, weights_->final_norm, 1, hidden, model_.rms_norm_eps,
-                                    normed.data, stream);
-        }
-        nn::Tensor<const __nv_bfloat16> head_in{normed.data, 1, hidden};
-        nn::Tensor<float> head_out{state_->dev_logits, 1, model_.vocab_size};
-        weights_->head.forward(c, head_in, head_out);
-        if (!measuring) {
-            scale_softcap_logits_f32(state_->dev_logits, 1, model_.vocab_size,
-                                     model_.output_multiplier, model_.final_logit_softcap,
-                                     stream);
+        float* const dst_logits = logits_out != nullptr ? logits_out : state_->dev_logits;
+        if (all_logits) {
+            auto normed = c.alloc<__nv_bfloat16>(m, hidden);
+            if (!measuring) {
+                kernels::norm::rms_norm(x.data, weights_->final_norm, m, hidden,
+                                        model_.rms_norm_eps, normed.data, stream);
+            }
+            nn::Tensor<const __nv_bfloat16> head_in{normed.data, m, hidden};
+            nn::Tensor<float> head_out{dst_logits, m, model_.vocab_size};
+            weights_->head.forward(c, head_in, head_out);
+            if (!measuring) {
+                scale_softcap_logits_f32(dst_logits, m, model_.vocab_size,
+                                         model_.output_multiplier, model_.final_logit_softcap,
+                                         stream);
+            }
+        } else {
+            auto normed = c.alloc<__nv_bfloat16>(1, hidden);
+            if (!measuring) {
+                const __nv_bfloat16* last = x.data + static_cast<std::size_t>(m - 1) * hidden;
+                kernels::norm::rms_norm(last, weights_->final_norm, 1, hidden,
+                                        model_.rms_norm_eps, normed.data, stream);
+            }
+            nn::Tensor<const __nv_bfloat16> head_in{normed.data, 1, hidden};
+            nn::Tensor<float> head_out{dst_logits, 1, model_.vocab_size};
+            weights_->head.forward(c, head_in, head_out);
+            if (!measuring) {
+                scale_softcap_logits_f32(dst_logits, 1, model_.vocab_size,
+                                         model_.output_multiplier, model_.final_logit_softcap,
+                                         stream);
+            }
         }
     }
 }
 
 void MuseGlimmerRuntime::run_chunk(std::span<const int32_t> tokens, int start_pos,
-                                   bool want_logits) {
+                                   bool want_logits, uint16_t* taps_out, float* logits_out,
+                                   int logits_rows) {
     const int m = static_cast<int>(tokens.size());
     if (m <= 0) return;
-    if (m > state_->chunk_cap) {
+    if (m > std::max(state_->chunk_cap, k_max_decode_m)) {
         throw std::invalid_argument("muse_glimmer: internal chunk exceeds measured cap");
     }
     CUDA_CHECK(cudaMemcpyAsync(state_->dev_tokens, tokens.data(),
@@ -167,10 +211,31 @@ void MuseGlimmerRuntime::run_chunk(std::span<const int32_t> tokens, int start_po
                                cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream_.get())));
     nn::Ctx ctx = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(),
                                 stream_.get());
-    forward_tokens(ctx, m, start_pos, want_logits);
+    forward_tokens(ctx, m, start_pos, want_logits, taps_out, logits_out, logits_rows);
 }
 
-PrefillResult MuseGlimmerRuntime::prefill(const PrefillRequest& req, draft::Drafter* /*drafter*/) {
+void MuseGlimmerRuntime::run_prefill_chunk(std::span<const int32_t> tokens, int start_pos,
+                                           bool want_logits, bool record_taps,
+                                           draft::Drafter* active_drafter) {
+    const int m = static_cast<int>(tokens.size());
+    if (m <= 0) return;
+    if (m > state_->chunk_cap) {
+        throw std::invalid_argument("muse_glimmer: internal chunk exceeds measured cap");
+    }
+    Stream stream = stream_.get();
+    CUDA_CHECK(cudaMemcpyAsync(state_->dev_tokens, tokens.data(),
+                               static_cast<std::size_t>(m) * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream)));
+    nn::Ctx ctx = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), stream);
+    const bool capture = record_taps && captures_taps();
+    auto taps = capture ? ctx.alloc<uint16_t>(m, tap_row_elems()) : nn::Tensor<uint16_t>{};
+    forward_tokens(ctx, m, start_pos, want_logits, capture ? taps.data : nullptr);
+    if (active_drafter != nullptr) {
+        active_drafter->note_prompt(tokens, capture ? taps.data : nullptr, start_pos, stream);
+    }
+}
+
+PrefillResult MuseGlimmerRuntime::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
     const int total = static_cast<int>(req.tokens.size());
     if (total <= 0) throw std::invalid_argument("muse_glimmer::prefill: empty prompt");
     if (req.slot_id != 0) {
@@ -185,6 +250,7 @@ PrefillResult MuseGlimmerRuntime::prefill(const PrefillRequest& req, draft::Draf
     if (req.start_pos == 0) {
         reset_slot(0);
     }
+    draft::Drafter* const active_drafter = drafter != nullptr ? drafter : drafter_;
 
     int done = 0;
     while (done < total) {
@@ -193,9 +259,10 @@ PrefillResult MuseGlimmerRuntime::prefill(const PrefillRequest& req, draft::Draf
         }
         const int n = std::min(state_->chunk_cap, total - done);
         const bool is_last = (done + n == total);
-        run_chunk(req.tokens.subspan(static_cast<std::size_t>(done),
-                                     static_cast<std::size_t>(n)),
-                  req.start_pos + done, is_last);
+        run_prefill_chunk(req.tokens.subspan(static_cast<std::size_t>(done),
+                                             static_cast<std::size_t>(n)),
+                          req.start_pos + done, is_last && req.wants_logits, req.record_taps,
+                          active_drafter);
         done += n;
     }
     return PrefillResult{
@@ -225,9 +292,15 @@ const float* MuseGlimmerRuntime::run_step(int m) {
         throw std::invalid_argument("muse_glimmer::run_step: invalid width");
     }
     const int pos = last_input_pos_ + (last_input_m_ - m);
+    uint16_t* const taps = captures_taps() ? state_->dev_taps : nullptr;
+    if (taps != nullptr &&
+        (m > state_->taps_capacity_rows ||
+         (num_taps_ > 0 ? num_taps_ : 1) > state_->taps_capacity_slots)) {
+        ensure_taps_capacity(m, num_taps_ > 0 ? num_taps_ : 1);
+    }
     run_chunk(std::span<const int32_t>(last_input_tokens_.data() + (last_input_m_ - m),
                                        static_cast<std::size_t>(m)),
-              pos, true);
+              pos, true, taps);
     return state_->dev_logits;
 }
 
