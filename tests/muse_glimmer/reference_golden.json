@@ -1,0 +1,421 @@
+{
+ "source": {
+  "base_repo": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B",
+  "revision": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+  "tokenizer_repo": "meta-models/Muse-Glimmer-1.5-30B"
+ },
+ "sha256": {
+  "config.json": "31b40c168a3f00c9ad4c4c480733b3329a11223fdd50b95d286350b3098cb30e",
+  "generation_config.json": "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9",
+  "chat_template.jinja": "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3",
+  "tokenizer_config.json": "69a5398d64dd4b539c8dda2cd66a36397950241d6846acd3e24c75ef3586137f",
+  "processor_config.json": "784f0c92dc2a04ba1656d5b7f76be180d3d53a28eb20be83d1b11f8bee6849f8",
+  "tokenizer.json": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d"
+ },
+ "reasoning_effort_map": {
+  "low": 8,
+  "medium": 32,
+  "high": 256,
+  "xhigh": 512
+ },
+ "default_reasoning_effort": "xhigh",
+ "chat_renders": [
+  {
+   "name": "basic_xhigh",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "cutoff_date": "2026-02-28",
+    "current_date": "2026-12-19",
+    "reasoning_effort": "xhigh"
+   },
+   "expected": [
+    "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 512.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>Hello<|eot|><|start|>assistant"
+   ]
+  },
+  {
+   "name": "sys_history_medium",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are helpful."
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "think",
+     "content": "Answer"
+    },
+    {
+     "role": "user",
+     "content": "Next"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "cutoff_date": "2026-02-28",
+    "current_date": "2026-12-19",
+    "reasoning_effort": "medium"
+   },
+   "expected": [
+    "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nYou are helpful.\n\nReasoning strength: 32.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>Hi<|eot|><|start|>assistant to=self<|message|>think<|eom|><|start|>assistant to=user<|message|>Answer<|eot|><|start|>user<|message|>Next<|eot|><|start|>assistant"
+   ]
+  },
+  {
+   "name": "reasoning_high",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Solve it"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "cutoff_date": "2026-02-28",
+    "current_date": "2026-12-19",
+    "reasoning_effort": "high"
+   },
+   "expected": [
+    "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 256.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>Solve it<|eot|><|start|>assistant"
+   ]
+  },
+  {
+   "name": "reasoning_low",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Quick"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "cutoff_date": "2026-02-28",
+    "current_date": "2026-12-19",
+    "reasoning_effort": "low"
+   },
+   "expected": [
+    "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 8.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>Quick<|eot|><|start|>assistant"
+   ]
+  }
+ ],
+ "tokenizer": {
+  "vocab_size": 202048,
+  "added_tokens": 2048,
+  "special_tokens": {
+   "<|begin_of_text|>": 200000,
+   "<|end_of_text|>": 200001,
+   "<|eom|>": 200007,
+   "<|eot|>": 200008,
+   "<|finetune_right_pad|>": 200018,
+   "<|start|>": 200022,
+   "<|message|>": 200023,
+   "<|image_start|>": 200080,
+   "<|image_end|>": 200081,
+   "<|vid_start|>": 200082,
+   "<|vid_end|>": 200083,
+   "<|vid_frame_separator|>": 200087,
+   "<|image|>": 200090,
+   "<|video|>": 200091,
+   "<|patch|>": 200092,
+   "mask_token_201818": 201818
+  },
+  "samples": [
+   {
+    "text": "Hello, world!\n",
+    "ids_no_special": [
+     19873,
+     24,
+     3817,
+     2881
+    ],
+    "ids_with_special": [
+     200000,
+     19873,
+     24,
+     3817,
+     2881
+    ],
+    "tokens_no_special": [
+     "Hello",
+     ",",
+     "Ġworld",
+     "!Ċ"
+    ],
+    "decoded_no_special": "Hello, world!\n",
+    "decoded_skip_special": "Hello, world!\n"
+   },
+   {
+    "text": "The quick brown fox jumps over 13 lazy dogs.",
+    "ids_no_special": [
+     954,
+     7202,
+     27756,
+     92637,
+     67072,
+     1278,
+     220,
+     974,
+     37463,
+     27570,
+     26
+    ],
+    "ids_with_special": [
+     200000,
+     954,
+     7202,
+     27756,
+     92637,
+     67072,
+     1278,
+     220,
+     974,
+     37463,
+     27570,
+     26
+    ],
+    "tokens_no_special": [
+     "The",
+     "Ġquick",
+     "Ġbrown",
+     "Ġfox",
+     "Ġjumps",
+     "Ġover",
+     "Ġ",
+     "13",
+     "Ġlazy",
+     "Ġdogs",
+     "."
+    ],
+    "decoded_no_special": "The quick brown fox jumps over 13 lazy dogs.",
+    "decoded_skip_special": "The quick brown fox jumps over 13 lazy dogs."
+   },
+   {
+    "text": "<|start|>assistant<|message|>Hi<|eot|>",
+    "ids_no_special": [
+     200022,
+     140680,
+     200023,
+     25181,
+     200008
+    ],
+    "ids_with_special": [
+     200000,
+     200022,
+     140680,
+     200023,
+     25181,
+     200008
+    ],
+    "tokens_no_special": [
+     "<|start|>",
+     "assistant",
+     "<|message|>",
+     "Hi",
+     "<|eot|>"
+    ],
+    "decoded_no_special": "<|start|>assistant<|message|>Hi<|eot|>",
+    "decoded_skip_special": "assistantHi"
+   },
+   {
+    "text": "<atem:function_calls>\n<atem:invoke name=\"foo\">\n<atem:parameter name=\"x\">1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+    "ids_no_special": [
+     40,
+     33255,
+     50337,
+     123688,
+     460,
+     40,
+     33255,
+     38,
+     68137,
+     1327,
+     508,
+     16662,
+     1153,
+     40,
+     33255,
+     38,
+     16691,
+     1327,
+     508,
+     100,
+     1110,
+     29,
+     695,
+     33255,
+     38,
+     16691,
+     460,
+     695,
+     33255,
+     38,
+     68137,
+     460,
+     695,
+     33255,
+     50337,
+     123688,
+     42
+    ],
+    "ids_with_special": [
+     200000,
+     40,
+     33255,
+     50337,
+     123688,
+     460,
+     40,
+     33255,
+     38,
+     68137,
+     1327,
+     508,
+     16662,
+     1153,
+     40,
+     33255,
+     38,
+     16691,
+     1327,
+     508,
+     100,
+     1110,
+     29,
+     695,
+     33255,
+     38,
+     16691,
+     460,
+     695,
+     33255,
+     38,
+     68137,
+     460,
+     695,
+     33255,
+     50337,
+     123688,
+     42
+    ],
+    "tokens_no_special": [
+     "<",
+     "atem",
+     ":function",
+     "_calls",
+     ">Ċ",
+     "<",
+     "atem",
+     ":",
+     "invoke",
+     "Ġname",
+     "=\"",
+     "foo",
+     "\">Ċ",
+     "<",
+     "atem",
+     ":",
+     "parameter",
+     "Ġname",
+     "=\"",
+     "x",
+     "\">",
+     "1",
+     "</",
+     "atem",
+     ":",
+     "parameter",
+     ">Ċ",
+     "</",
+     "atem",
+     ":",
+     "invoke",
+     ">Ċ",
+     "</",
+     "atem",
+     ":function",
+     "_calls",
+     ">"
+    ],
+    "decoded_no_special": "<atem:function_calls>\n<atem:invoke name=\"foo\">\n<atem:parameter name=\"x\">1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+    "decoded_skip_special": "<atem:function_calls>\n<atem:invoke name=\"foo\">\n<atem:parameter name=\"x\">1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+   },
+   {
+    "text": " café — π ≈ 3.14159\n\tdef f(x):\n    return x**2",
+    "ids_no_special": [
+     49652,
+     2290,
+     2795,
+     32163,
+     220,
+     31,
+     26,
+     13944,
+     3933,
+     198,
+     31354,
+     288,
+     2595,
+     1960,
+     277,
+     677,
+     831,
+     442,
+     30
+    ],
+    "ids_with_special": [
+     200000,
+     49652,
+     2290,
+     2795,
+     32163,
+     220,
+     31,
+     26,
+     13944,
+     3933,
+     198,
+     31354,
+     288,
+     2595,
+     1960,
+     277,
+     677,
+     831,
+     442,
+     30
+    ],
+    "tokens_no_special": [
+     "ĠcafÃ©",
+     "ĠâĢĶ",
+     "ĠÏĢ",
+     "ĠâīĪ",
+     "Ġ",
+     "3",
+     ".",
+     "141",
+     "59",
+     "Ċ",
+     "ĉdef",
+     "Ġf",
+     "(x",
+     "):Ċ",
+     "ĠĠĠ",
+     "Ġreturn",
+     "Ġx",
+     "**",
+     "2"
+    ],
+    "decoded_no_special": " café — π ≈ 3.14159\n\tdef f(x):\n    return x**2",
+    "decoded_skip_special": " café — π ≈ 3.14159\n\tdef f(x):\n    return x**2"
+   }
+  ]
+ }
+}
