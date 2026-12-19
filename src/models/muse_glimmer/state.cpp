@@ -1,5 +1,7 @@
 #include "models/muse_glimmer/internal.h"
 
+#include "models/muse_glimmer/ops.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -95,7 +97,8 @@ MuseGlimmerRuntime::MuseGlimmerRuntime(const RuntimeConfig& cfg, edit::Plan edit
     state_->attn_scratch = cuda::Arena(k_min_attn_scratch_bytes);
     state_->attn_scratch_bytes = k_min_attn_scratch_bytes;
 
-    state_->sampler.init(model_.vocab_size, 1, 1, 0.0f);
+    tap_slot_.assign(static_cast<std::size_t>(k_layers), -1);
+    state_->sampler.init(model_.vocab_size, 1, k_max_decode_m, 0.0f);
 
     // Measure the activation + linear scratch required for prefill and decode passes.
     std::size_t peak = 0;
@@ -188,6 +191,76 @@ void MuseGlimmerRuntime::reset_slot(int32_t slot_id) {
     state_->sampler.reset_slot(0, stream_.get());
     last_input_m_ = 0;
     last_input_pos_ = 0;
+}
+
+void MuseGlimmerRuntime::ensure_taps_capacity(int rows, int slots) {
+    if (rows <= 0 || slots <= 0) return;
+    if (rows <= state_->taps_capacity_rows && slots <= state_->taps_capacity_slots &&
+        state_->dev_taps != nullptr) {
+        return;
+    }
+    const int new_rows = std::max(rows, state_->taps_capacity_rows);
+    const int new_slots = std::max(slots, state_->taps_capacity_slots);
+    const std::size_t bytes = static_cast<std::size_t>(new_rows) *
+                              static_cast<std::size_t>(new_slots) *
+                              static_cast<std::size_t>(k_hidden) * sizeof(uint16_t);
+    state_->taps_arena = cuda::Arena(align_up(bytes, k_align_bytes));
+    state_->dev_taps = reinterpret_cast<uint16_t*>(state_->taps_arena.data());
+    state_->taps_capacity_rows = new_rows;
+    state_->taps_capacity_slots = new_slots;
+}
+
+void MuseGlimmerRuntime::bind_drafter(draft::Drafter* drafter) {
+    drafter_ = drafter;
+    tap_slot_.assign(static_cast<std::size_t>(k_layers), -1);
+    num_taps_ = 0;
+    wants_final_h_ = false;
+    const bool has_taps = drafter_ != nullptr && drafter_->has_taps();
+    if (has_taps) {
+        const TapLayerPlan plan = plan_tap_layers(drafter_->requested_tap_layers());
+        tap_slot_.assign(plan.slot.begin(), plan.slot.end());
+        num_taps_ = plan.count;
+        wants_final_h_ = plan.final_hidden;
+        ensure_taps_capacity(std::max(k_max_step_inputs, k_max_decode_m),
+                             num_taps_ > 0 ? num_taps_ : 1);
+    } else {
+        state_->taps_arena = cuda::Arena{};
+        state_->dev_taps = nullptr;
+        state_->taps_capacity_rows = 0;
+        state_->taps_capacity_slots = 0;
+    }
+    if (drafter_ != nullptr) {
+        const std::size_t spec_bytes = static_cast<std::size_t>(k_max_decode_m) *
+                                       static_cast<std::size_t>(model_.vocab_size) *
+                                       sizeof(float);
+        if (state_->dev_spec_logits == nullptr) {
+            state_->spec_logits = cuda::DeviceBuffer(spec_bytes);
+            state_->dev_spec_logits = static_cast<float*>(state_->spec_logits.data());
+        }
+    } else {
+        state_->spec_logits = cuda::DeviceBuffer{};
+        state_->dev_spec_logits = nullptr;
+    }
+    if (has_taps && captures_taps()) {
+        std::size_t peak = state_->scratch_bytes;
+        {
+            nn::Ctx m = nn::Ctx::measure();
+            auto taps = m.alloc<uint16_t>(state_->chunk_cap, tap_row_elems());
+            forward_tokens(m, state_->chunk_cap, 0, false, taps.data);
+            peak = std::max(peak, m.total_bytes());
+        }
+        {
+            nn::Ctx m = nn::Ctx::measure();
+            forward_tokens(m, k_max_decode_m, 0, true, nullptr, state_->dev_spec_logits,
+                           k_max_decode_m);
+            peak = std::max(peak, m.total_bytes());
+        }
+        const std::size_t needed = align_up(peak, k_align_bytes);
+        if (needed > state_->scratch_bytes) {
+            state_->scratch_bytes = needed;
+            state_->scratch = cuda::Arena(needed);
+        }
+    }
 }
 
 void MuseGlimmerRuntime::ensure_block_table_capacity(int pages) {
