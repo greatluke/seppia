@@ -10,6 +10,8 @@
 #include <cstddef>
 #include <span>
 
+#include <cuda_bf16.h>
+
 namespace seppia::models::muse_glimmer {
 
 // Applies the Muse-Glimmer LM-head epilogue:
@@ -59,5 +61,10 @@ inline draft::SharedWeights make_shared_weights(const weights::Dense& embed,
     sw.embed_on_host = false;
     return sw;
 }
+
+void fused_residual_post_norm(const __nv_bfloat16* src, const __nv_bfloat16* x_in,
+                              const float* post_w, const float* next_w, int rows, int cols,
+                              float post_eps, float next_eps, __nv_bfloat16* x_out,
+                              __nv_bfloat16* next_out, Stream stream);
 
 }  // namespace seppia::models::muse_glimmer

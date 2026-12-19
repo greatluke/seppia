@@ -1,6 +1,7 @@
 #include "models/muse_glimmer/internal.h"
 
 #include "core/log.h"
+#include "kernels/dense/dense.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -32,6 +33,38 @@ std::size_t dense_bytes(const weights::Dense& d) {
     }
     return static_cast<std::size_t>(d.rows) * (static_cast<std::size_t>(d.cols) / spec.qk) *
            spec.block_bytes;
+}
+
+bool repack_eligible(const weights::Dense& d) noexcept {
+    return d.layout == weights::DenseLayout::row_major && d.scales == nullptr &&
+           d.zeros == nullptr && d.row_map == nullptr &&
+           kernels::dense::s8tc_matrix_bytes(d.format, d.rows, d.cols) > 0;
+}
+
+std::size_t stored_dense_bytes(const weights::Dense& d) {
+    if (repack_eligible(d)) {
+        return kernels::dense::s8tc_matrix_bytes(d.format, d.rows, d.cols);
+    }
+    return dense_bytes(d);
+}
+
+bool fuse_qkvg_eligible(const weights::Dense& q, const weights::Dense& k, const weights::Dense& v,
+                        const weights::Dense& g) {
+    if (!repack_eligible(q) || !repack_eligible(k) || !repack_eligible(v) ||
+        !repack_eligible(g)) {
+        return false;
+    }
+    if (q.format != k.format || q.format != v.format || q.format != g.format ||
+        q.cols != k.cols || q.cols != v.cols || q.cols != g.cols) {
+        return false;
+    }
+    if ((q.rows % 16) != 0 || (k.rows % 16) != 0 || (v.rows % 16) != 0 || (g.rows % 16) != 0) {
+        return false;
+    }
+    const int rows = q.rows + k.rows + v.rows + g.rows;
+    const std::size_t sum = stored_dense_bytes(q) + stored_dense_bytes(k) +
+                            stored_dense_bytes(v) + stored_dense_bytes(g);
+    return kernels::dense::s8tc_matrix_bytes(q.format, rows, q.cols) == sum;
 }
 
 void upload_dense_tensor(const checkpoint::Bundle& bundle, std::string_view name,
@@ -157,19 +190,42 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 
     // Total aligned VRAM for every text tensor retained by the runtime.
     std::size_t total = 0;
+    std::size_t raw_stage_need = 0;
     auto reserve_bytes = [&](std::size_t bytes) {
         total += align_up(bytes, k_align_bytes);
     };
+    auto note_raw_stage = [&](const weights::Dense& d) {
+        if (repack_eligible(d)) raw_stage_need = std::max(raw_stage_need, dense_bytes(d));
+    };
     reserve_bytes(dense_bytes(mw.embed));
     reserve_bytes(static_cast<std::size_t>(hidden) * sizeof(float));
-    reserve_bytes(dense_bytes(mw.lm_head));
+    reserve_bytes(stored_dense_bytes(mw.lm_head));
+    note_raw_stage(mw.lm_head);
     for (int l = 0; l < k_layers; ++l) {
         const LayerWeights& lw = mw.layers[static_cast<std::size_t>(l)];
         reserve_bytes(static_cast<std::size_t>(hidden) * sizeof(float) * 4u);
         const weights::Dense* mats[8] = {&lw.attn_q, &lw.attn_k, &lw.attn_v, &lw.attn_output,
                                          &lw.attn_gate, &lw.ffn_gate, &lw.ffn_up,
                                          &lw.ffn_down};
-        for (const weights::Dense* d : mats) reserve_bytes(dense_bytes(*d));
+        for (const weights::Dense* d : mats) note_raw_stage(*d);
+        const bool fuse_qkvg =
+            fuse_qkvg_eligible(lw.attn_q, lw.attn_k, lw.attn_v, lw.attn_gate);
+        if (fuse_qkvg) {
+            const std::size_t sum = stored_dense_bytes(lw.attn_q) +
+                                    stored_dense_bytes(lw.attn_k) +
+                                    stored_dense_bytes(lw.attn_v) +
+                                    stored_dense_bytes(lw.attn_gate);
+            reserve_bytes(sum);
+        } else {
+            reserve_bytes(stored_dense_bytes(lw.attn_q));
+            reserve_bytes(stored_dense_bytes(lw.attn_k));
+            reserve_bytes(stored_dense_bytes(lw.attn_v));
+            reserve_bytes(stored_dense_bytes(lw.attn_gate));
+        }
+        reserve_bytes(stored_dense_bytes(lw.attn_output));
+        reserve_bytes(stored_dense_bytes(lw.ffn_gate));
+        reserve_bytes(stored_dense_bytes(lw.ffn_up));
+        reserve_bytes(stored_dense_bytes(lw.ffn_down));
     }
 
     auto w = std::make_unique<Weights>();
@@ -185,20 +241,42 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         }
         return out;
     };
+    cuda::DeviceBuffer raw_stage(raw_stage_need);
 
+    auto upload_raw_into = [&](TensorRole role, int layer, const weights::Dense& proto,
+                               int heads_or_zero, void* dst) {
+        const std::string name = tensor_name(bundle.container(), role, layer);
+        upload_dense_tensor(bundle, name, proto, permute_qk && heads_or_zero > 0, heads_or_zero,
+                            stream, dst);
+    };
+    auto upload_repacked_into = [&](TensorRole role, int layer, const weights::Dense& proto,
+                                    int heads_or_zero, void* dst) {
+        upload_raw_into(role, layer, proto, heads_or_zero, raw_stage.data());
+        kernels::dense::repack_to_s8tc(raw_stage.data(), proto.format, proto.rows, proto.cols,
+                                       dst, stream);
+    };
     auto upload_matrix = [&](TensorRole role, int layer, const weights::Dense& proto,
                              int heads_or_zero) {
-        const std::size_t bytes = dense_bytes(proto);
+        const bool repack = repack_eligible(proto);
+        const std::size_t bytes = stored_dense_bytes(proto);
         void* dst = alloc_dst(bytes);
-        const std::string name = tensor_name(bundle.container(), role, layer);
-        upload_dense_tensor(bundle, name, proto, permute_qk && heads_or_zero > 0,
-                            heads_or_zero, stream, dst);
+        if (repack) {
+            upload_repacked_into(role, layer, proto, heads_or_zero, dst);
+        } else {
+            upload_raw_into(role, layer, proto, heads_or_zero, dst);
+        }
         weights::Dense out = proto;
         out.data = dst;
+        if (repack) out.layout = weights::DenseLayout::s8tc_16x32;
         return out;
     };
 
-    w->embed.table = upload_matrix(TensorRole::embed, -1, mw.embed, 0);
+    {
+        void* dst = alloc_dst(dense_bytes(mw.embed));
+        upload_raw_into(TensorRole::embed, -1, mw.embed, 0, dst);
+        w->embed.table = mw.embed;
+        w->embed.table.data = dst;
+    }
     w->embed.norm_w = nullptr;
     w->embed.paths = &cfg.profile.precision.paths;
     w->embed.norm_eps = model.rms_norm_eps;
@@ -230,11 +308,44 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             bundle, tensor_name(bundle.container(), TensorRole::post_ffw_norm, l), hidden,
             shift_layer_norms, stream, alloc_dst(static_cast<std::size_t>(hidden) * sizeof(float)));
 
-        const weights::Dense dq = upload_matrix(TensorRole::attn_q, l, lw.attn_q, k_q_heads);
-        const weights::Dense dk = upload_matrix(TensorRole::attn_k, l, lw.attn_k, k_kv_heads);
-        const weights::Dense dv = upload_matrix(TensorRole::attn_v, l, lw.attn_v, 0);
+        weights::Dense dq{};
+        weights::Dense dk{};
+        weights::Dense dv{};
+        weights::Dense dgate{};
+        weights::Dense dqkv{};
+        if (fuse_qkvg_eligible(lw.attn_q, lw.attn_k, lw.attn_v, lw.attn_gate)) {
+            const std::size_t qb = stored_dense_bytes(lw.attn_q);
+            const std::size_t kb = stored_dense_bytes(lw.attn_k);
+            const std::size_t vb = stored_dense_bytes(lw.attn_v);
+            const std::size_t gb = stored_dense_bytes(lw.attn_gate);
+            auto* dst = static_cast<std::byte*>(alloc_dst(qb + kb + vb + gb));
+            upload_repacked_into(TensorRole::attn_q, l, lw.attn_q, k_q_heads, dst);
+            upload_repacked_into(TensorRole::attn_k, l, lw.attn_k, k_kv_heads, dst + qb);
+            upload_repacked_into(TensorRole::attn_v, l, lw.attn_v, 0, dst + qb + kb);
+            upload_repacked_into(TensorRole::attn_gate, l, lw.attn_gate, 0, dst + qb + kb + vb);
+            dq = lw.attn_q;
+            dq.data = dst;
+            dq.layout = weights::DenseLayout::s8tc_16x32;
+            dk = lw.attn_k;
+            dk.data = dst + qb;
+            dk.layout = weights::DenseLayout::s8tc_16x32;
+            dv = lw.attn_v;
+            dv.data = dst + qb + kb;
+            dv.layout = weights::DenseLayout::s8tc_16x32;
+            dgate = lw.attn_gate;
+            dgate.data = dst + qb + kb + vb;
+            dgate.layout = weights::DenseLayout::s8tc_16x32;
+            dqkv = lw.attn_q;
+            dqkv.rows = lw.attn_q.rows + lw.attn_k.rows + lw.attn_v.rows + lw.attn_gate.rows;
+            dqkv.data = dst;
+            dqkv.layout = weights::DenseLayout::s8tc_16x32;
+        } else {
+            dq = upload_matrix(TensorRole::attn_q, l, lw.attn_q, k_q_heads);
+            dk = upload_matrix(TensorRole::attn_k, l, lw.attn_k, k_kv_heads);
+            dv = upload_matrix(TensorRole::attn_v, l, lw.attn_v, 0);
+            dgate = upload_matrix(TensorRole::attn_gate, l, lw.attn_gate, 0);
+        }
         const weights::Dense dout = upload_matrix(TensorRole::attn_output, l, lw.attn_output, 0);
-        const weights::Dense dgate = upload_matrix(TensorRole::attn_gate, l, lw.attn_gate, 0);
         const weights::Dense dfgate = upload_matrix(TensorRole::ffn_gate, l, lw.ffn_gate, 0);
         const weights::Dense dfup = upload_matrix(TensorRole::ffn_up, l, lw.ffn_up, 0);
         const weights::Dense dfdown = upload_matrix(TensorRole::ffn_down, l, lw.ffn_down, 0);
@@ -247,6 +358,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         lp.v = make_linear(dv, cfg);
         lp.out = make_linear(dout, cfg);
         lp.gate = make_linear(dgate, cfg);
+        if (dqkv.rows > 0) lp.qkv_fused = make_linear(dqkv, cfg);
         lp.mlp.fc1 = make_linear(dfgate, cfg);
         lp.mlp.up = make_linear(dfup, cfg);
         lp.mlp.fc2 = make_linear(dfdown, cfg);
