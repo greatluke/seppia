@@ -2,16 +2,21 @@
 
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "core/log.h"
 #include "core/memory.h"
+#include "core/os.h"
 #include "core/perf.h"
 #include "models/common/spec_helpers.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -100,8 +105,23 @@ BatchResult MuseGlimmerRuntime::step_batch(const BatchRequest& req) {
         }
         SEPPIA_CHECK(state_->dev_spec_logits != nullptr,
                      "muse_glimmer::step_batch: spec verify requires bound drafter buffers");
+        struct ProfEvents {
+            cudaEvent_t ev[3] = {nullptr, nullptr, nullptr};
+            ~ProfEvents() noexcept {
+                for (cudaEvent_t e : ev) {
+                    if (e != nullptr) (void)cudaEventDestroy(e);
+                }
+            }
+        } prof_ev;
+        const bool prof = state_->spec_profile;
+        const cudaStream_t cstream = static_cast<cudaStream_t>(stream);
+        if (prof) {
+            for (cudaEvent_t& e : prof_ev.ev) CUDA_CHECK(cudaEventCreate(&e));
+            CUDA_CHECK(cudaEventRecord(prof_ev.ev[0], cstream));
+        }
         run_chunk(std::span<const int32_t>(tokens.data(), static_cast<std::size_t>(rows)),
                   slot.seq_tokens, true, taps_ptr, state_->dev_spec_logits, rows);
+        if (prof) CUDA_CHECK(cudaEventRecord(prof_ev.ev[1], cstream));
 
         BatchRequest effective = req;
         effective.bucket_slots = 1;
@@ -110,9 +130,20 @@ BatchResult MuseGlimmerRuntime::step_batch(const BatchRequest& req) {
         effective.verify_bucket_rows = rows;
         state_->sampler.stage_request(effective, stream);
         state_->sampler.emit_apply_and_sample(state_->dev_spec_logits, model_.vocab_size,
-                                              effective, stream, true);
+                                              effective, stream,
+                                              state_->sampler.slot_has_modifiers(0));
+        if (prof) CUDA_CHECK(cudaEventRecord(prof_ev.ev[2], cstream));
         BatchResult result = state_->sampler.download_and_commit(
             effective, stream, state_->dev_spec_logits, model_.vocab_size);
+        if (prof) {
+            float fwd_ms = 0.0f;
+            float sample_ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&fwd_ms, prof_ev.ev[0], prof_ev.ev[1]));
+            CUDA_CHECK(cudaEventElapsedTime(&sample_ms, prof_ev.ev[1], prof_ev.ev[2]));
+            state_->prof_forward_ms = static_cast<double>(fwd_ms);
+            state_->prof_sample_ms = static_cast<double>(sample_ms);
+            state_->prof_rows = rows;
+        }
         result.was_graph_capture = false;
         if (req.record_taps && (num_taps_ > 0 || wants_final_h_)) {
             result.verified_taps_bf16_dev = taps_ptr;
@@ -150,7 +181,7 @@ BatchResult MuseGlimmerRuntime::step_batch(const BatchRequest& req) {
     effective.total_rows = 1;
     state_->sampler.stage_request(effective, stream);
     state_->sampler.emit_apply_and_sample(state_->dev_logits, model_.vocab_size, effective,
-                                          stream, true);
+                                          stream, state_->sampler.slot_has_modifiers(0));
     BatchResult result = state_->sampler.download_and_commit(
         effective, stream, state_->dev_logits, model_.vocab_size);
     result.was_graph_capture = false;
@@ -171,13 +202,43 @@ SpecStats MuseGlimmerRuntime::run_spec_decode(
         throw std::invalid_argument("muse_glimmer::run_spec_decode: start_pos out of range");
     }
     if (drafter_ != &drafter) bind_drafter(&drafter);
-    set_slot_modifiers(0, sampling, prompt_ids);
+    const std::span<const int32_t> penalty_history =
+        sampling.repeat_last_n == -1 ? prompt_ids : std::span<const int32_t>{};
+    set_slot_modifiers(0, sampling, penalty_history);
 
     SpecStats stats{};
     if (max_new_tokens <= 0) {
         stats.finish = FinishReason::length;
         return stats;
     }
+
+    const std::string prof_env = os::env_var("SEPPIA_MUSE_SPEC_PROFILE");
+    const bool profile = !prof_env.empty() && prof_env != "0";
+    state_->spec_profile = profile;
+    int spec_max_draft = k_spec_default_draft_tokens;
+    const std::string cap_env = os::env_var("SEPPIA_MUSE_SPEC_MAX_DRAFT");
+    if (!cap_env.empty()) {
+        const int requested = std::atoi(cap_env.c_str());
+        if (requested >= 0) spec_max_draft = std::clamp(requested, 0, k_max_decode_m - 1);
+    }
+    const auto clk = []() noexcept { return std::chrono::steady_clock::now(); };
+    const auto elapsed_ms = [](std::chrono::steady_clock::time_point a,
+                               std::chrono::steady_clock::time_point b) noexcept {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    double prof_draft_wait_ms = 0.0;
+    double prof_propose_ms = 0.0;
+    double prof_advance_ms = 0.0;
+    double prof_step_ms = 0.0;
+    double prof_forward_ms = 0.0;
+    double prof_sample_ms = 0.0;
+    double prof_commit_ms = 0.0;
+    double prof_callback_ms = 0.0;
+    int prof_rounds = 0;
+    int prof_verified_rounds = 0;
+    std::array<double, static_cast<std::size_t>(k_max_decode_m + 1)> prof_fwd_by_rows{};
+    std::array<int, static_cast<std::size_t>(k_max_decode_m + 1)> prof_rows_count{};
+    std::array<int, static_cast<std::size_t>(k_max_decode_m + 1)> prof_acc_hist{};
 
     const int bm_words = state_->sampler.bitmask_words();
     const int bm_stride = state_->sampler.bitmask_stride_words();
@@ -192,15 +253,23 @@ SpecStats MuseGlimmerRuntime::run_spec_decode(
     const bool mask0 =
         constraint != nullptr && constraint->is_active() &&
         constraint->fill_bitmask(bitmask.data(), bm_words);
+    const std::span<const int32_t> forced = sampling.forced;
+    int forced_pos = 0;
     const SlotSampling ss0 =
         make_slot_sampling(sampling, seed, rng_counter++, has_mods, mask0);
-    const SlotSampleResult first_res = state_->sampler.sample_single_logits(
-        0, first_logits_dev, model_.vocab_size, ss0, mask0 ? bitmask.data() : nullptr, bm_stride,
-        stream);
-    if (first_res.error == SlotError::invalid_logits) {
-        throw std::runtime_error("invalid_logits");
+    int32_t anchor0 = -1;
+    if (!forced.empty()) {
+        anchor0 = forced[0];
+        forced_pos = 1;
+    } else {
+        const SlotSampleResult first_res = state_->sampler.sample_single_logits(
+            0, first_logits_dev, model_.vocab_size, ss0, mask0 ? bitmask.data() : nullptr,
+            bm_stride, stream);
+        if (first_res.error == SlotError::invalid_logits) {
+            throw std::runtime_error("invalid_logits");
+        }
+        anchor0 = first_res.token_id;
     }
-    const int32_t anchor0 = first_res.token_id;
     validate_sampled_token(anchor0, model_.vocab_size);
     if (constraint != nullptr) {
         constraint->accept(anchor0);
@@ -241,8 +310,14 @@ SpecStats MuseGlimmerRuntime::run_spec_decode(
     int pos = start_pos;
     std::array<int32_t, k_max_decode_m> committed{};
     const float temp = sampling.temperature;
-    draft::Proposal prop =
-        drafter.propose(anchor, pos, temp, next_draft_seed(), stream);
+    draft::Proposal prop{};
+    bool prop_ready = false;
+    if (forced_pos >= static_cast<int>(forced.size())) {
+        const auto t0 = clk();
+        prop = drafter.propose(anchor, pos, temp, next_draft_seed(), stream);
+        prof_propose_ms += elapsed_ms(t0, clk());
+        prop_ready = true;
+    }
 
     while (stats.generated_tokens < max_new_tokens) {
         if (cancel.is_requested()) {
@@ -253,13 +328,13 @@ SpecStats MuseGlimmerRuntime::run_spec_decode(
             stats.finish = FinishReason::ctx_limit;
             break;
         }
+        const int round_pos = pos;
+        const int remaining_ctx = state_->max_ctx - round_pos;
         if (hook != nullptr && hook->before_round &&
-            !hook->before_round(pos, k_max_decode_m)) {
+            !hook->before_round(pos, std::min(k_max_decode_m, remaining_ctx))) {
             stats.finish = FinishReason::cancelled;
             break;
         }
-        const int round_pos = pos;
-        const int remaining_ctx = state_->max_ctx - round_pos;
         const int remaining_gen = max_new_tokens - stats.generated_tokens;
         const int remaining_force =
             constraint != nullptr ? constraint->remaining_before_forced_close() : -1;
@@ -270,13 +345,25 @@ SpecStats MuseGlimmerRuntime::run_spec_decode(
             (!constraint->pending_forced_tokens().empty() || constraint->is_active() ||
              constraint->may_activate_within(k_max_decode_m - 1));
 
-        const int max_draft = std::min({prop.max_tokens, k_max_decode_m - 1,
-                                        remaining_ctx - 1, remaining_spec - 1});
+        const bool forced_round = forced_pos < static_cast<int>(forced.size());
+        if (!forced_round && !prop_ready) {
+            const auto t0 = clk();
+            prop = drafter.propose(anchor, pos, temp, next_draft_seed(), stream);
+            prof_propose_ms += elapsed_ms(t0, clk());
+            prop_ready = true;
+        }
+        const int max_draft =
+            forced_round ? 0
+                         : std::min({prop.max_tokens, spec_max_draft,
+                                     remaining_ctx - 1, remaining_spec - 1});
+        const auto t_dl0 = clk();
         int draft_count =
-            (prop.tree_spec_dev == nullptr && max_draft > 0 && !force_single)
+            (!forced_round && prop_ready && prop.tree_spec_dev == nullptr && max_draft > 0 &&
+             !force_single)
                 ? download_draft_tokens(prop, max_draft, host_draft_count, host_draft_tokens,
                                         stream)
                 : 0;
+        if (profile) prof_draft_wait_ms += elapsed_ms(t_dl0, clk());
         if (constraint != nullptr && draft_count > 0) {
             draft_count = clip_constrained_draft(
                 constraint,
@@ -287,7 +374,8 @@ SpecStats MuseGlimmerRuntime::run_spec_decode(
         const bool masked =
             constraint != nullptr && constraint->is_active() &&
             constraint->fill_bitmask(bitmask.data(), bm_words);
-        const SlotSampling ss = make_slot_sampling(sampling, seed, rng_counter, has_mods, masked);
+        SlotSampling ss = make_slot_sampling(sampling, seed, rng_counter, has_mods, masked);
+        if (forced_round) ss.forced_token_id = forced[static_cast<std::size_t>(forced_pos)];
         const SlotInput slot{
             .slot_id = 0,
             .token_id = anchor,
@@ -299,6 +387,7 @@ SpecStats MuseGlimmerRuntime::run_spec_decode(
         };
         const std::span<const int32_t> draft_span(host_draft_tokens,
                                                   static_cast<std::size_t>(draft_count));
+        const auto t_step0 = clk();
         const BatchResult br = step_batch(BatchRequest{
             .bucket_slots = 1,
             .verify_bucket_rows = draft_count > 0 ? rows : 0,
@@ -312,12 +401,31 @@ SpecStats MuseGlimmerRuntime::run_spec_decode(
             .record_taps = need_taps,
             .allow_graph = false,
         });
+        const auto t_step1 = clk();
+        if (profile) {
+            prof_step_ms += elapsed_ms(t_step0, t_step1);
+            ++prof_rounds;
+            if (draft_count > 0) {
+                ++prof_verified_rounds;
+                prof_forward_ms += state_->prof_forward_ms;
+                prof_sample_ms += state_->prof_sample_ms;
+                if (rows >= 1 && rows <= k_max_decode_m) {
+                    prof_fwd_by_rows[static_cast<std::size_t>(rows)] += state_->prof_forward_ms;
+                    ++prof_rows_count[static_cast<std::size_t>(rows)];
+                }
+            }
+        }
         if (!br.slot_errors.empty() && br.slot_errors[0] == SlotError::invalid_logits) {
             throw std::runtime_error("invalid_logits");
         }
+        const auto t_commit0 = profile ? clk() : std::chrono::steady_clock::time_point{};
         const int raw_acc = !br.slot_accepted_tokens.empty()
                                 ? std::clamp(br.slot_accepted_tokens[0], 1, rows)
                                 : 1;
+        if (profile && draft_count > 0) {
+            const int acc_d = std::clamp(raw_acc - 1, 0, k_max_decode_m);
+            ++prof_acc_hist[static_cast<std::size_t>(acc_d)];
+        }
         rng_counter += static_cast<uint64_t>(raw_acc);
         for (int i = 0; i < raw_acc; ++i) {
             committed[static_cast<std::size_t>(i)] =
@@ -341,6 +449,8 @@ SpecStats MuseGlimmerRuntime::run_spec_decode(
         stats.rounds += 1;
         stats.accepted_tokens += keep_round_acc;
         stats.generated_tokens += emit_n;
+        if (forced_round) ++forced_pos;
+        if (profile) prof_commit_ms += elapsed_ms(t_commit0, clk());
 
         const std::span<const int32_t> emit_span(committed.data(),
                                                  static_cast<std::size_t>(emit_n));
@@ -352,25 +462,82 @@ SpecStats MuseGlimmerRuntime::run_spec_decode(
         pos = round_pos + keep_acc + 1;
 
         if (pre_terminal) {
+            const auto t_fin0 = clk();
             drafter.finish_round(
                 std::span<const int32_t>(committed.data(), static_cast<std::size_t>(keep_acc)),
                 nullptr, taps_dev, round_pos + 1, stream);
-            const bool hit_cancel =
-                pre_cancel || (on_tokens && !emit_span.empty() && !on_tokens(emit_span));
+            if (profile) prof_advance_ms += elapsed_ms(t_fin0, clk());
+            bool keep_emit = true;
+            if (on_tokens && !emit_span.empty()) {
+                const auto t_cb0 = clk();
+                keep_emit = on_tokens(emit_span);
+                if (profile) prof_callback_ms += elapsed_ms(t_cb0, clk());
+            }
+            const bool hit_cancel = pre_cancel || !keep_emit;
             stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
             break;
         }
 
         anchor = committed[static_cast<std::size_t>(round_len - 1)];
+        const auto t_adv0 = clk();
         prop = drafter.advance(
             std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),
             nullptr, taps_dev, round_pos + 1, temp, next_draft_seed(), stream);
-        if ((on_tokens && !emit_span.empty() && !on_tokens(emit_span)) ||
+        if (profile) prof_advance_ms += elapsed_ms(t_adv0, clk());
+        prop_ready = true;
+        bool keep_emit = true;
+        if (on_tokens && !emit_span.empty()) {
+            const auto t_cb0 = clk();
+            keep_emit = on_tokens(emit_span);
+            if (profile) prof_callback_ms += elapsed_ms(t_cb0, clk());
+        }
+        if (!keep_emit ||
             (hook != nullptr && hook->after_round && !hook->after_round(pos, emit_span))) {
             stats.drafter_synced = false;
             stats.finish = FinishReason::cancelled;
             break;
         }
+    }
+    if (profile) {
+        char msg[1024];
+        const int denom = std::max(1, prof_rounds);
+        const int vdenom = std::max(1, prof_verified_rounds);
+        std::snprintf(
+            msg, sizeof(msg),
+            "muse_glimmer spec profile: rounds=%d verified=%d propose_launch=%.3fms "
+            "draft_wait=%.3fms advance=%.3fms step=%.3fms fwd=%.3fms sample=%.3fms "
+            "commit=%.3fms callback=%.3fms per_round(step=%.3f fwd=%.3f sample=%.3f "
+            "draft_drain=%.3f advance=%.3f commit=%.3f cb=%.3f) rows=",
+            prof_rounds, prof_verified_rounds, prof_propose_ms,
+            prof_draft_wait_ms / denom, prof_advance_ms / denom, prof_step_ms / denom,
+            prof_forward_ms / vdenom, prof_sample_ms / vdenom, prof_commit_ms / denom,
+            prof_callback_ms / denom, prof_step_ms / denom, prof_forward_ms / vdenom,
+            prof_sample_ms / vdenom, prof_draft_wait_ms / denom, prof_advance_ms / denom,
+            prof_commit_ms / denom, prof_callback_ms / denom);
+        std::string row_hist;
+        for (int r = 1; r <= k_max_decode_m; ++r) {
+            const auto idx = static_cast<std::size_t>(r);
+            if (prof_rows_count[idx] <= 0) continue;
+            char part[96];
+            std::snprintf(part, sizeof(part), "%s%d:%d=%.3fms", row_hist.empty() ? "" : ",",
+                          r, prof_rows_count[idx],
+                          prof_fwd_by_rows[idx] / prof_rows_count[idx]);
+            row_hist += part;
+        }
+        std::string acc_hist;
+        for (int a = 0; a <= k_max_decode_m; ++a) {
+            const auto idx = static_cast<std::size_t>(a);
+            if (prof_acc_hist[idx] <= 0) continue;
+            char part[48];
+            std::snprintf(part, sizeof(part), "%s%d:%d", acc_hist.empty() ? "" : ",",
+                          a, prof_acc_hist[idx]);
+            acc_hist += part;
+        }
+        std::string full(msg);
+        full += row_hist;
+        full += " acc=";
+        full += acc_hist;
+        log::info(full);
     }
     return stats;
 }

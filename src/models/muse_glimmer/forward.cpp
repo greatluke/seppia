@@ -118,10 +118,14 @@ void MuseGlimmerRuntime::forward_tokens(nn::Ctx& c, int m, std::int64_t pos0, bo
             prep.rms_norm_eps = model_.rms_norm_eps;
             kernels::attn::muse_glimmer_prep(prep, stream);
 
-            const int splits = m <= 8
-                                   ? kernels::attn::muse_glimmer_choose_splits(
-                                         m, pos0 + static_cast<std::int64_t>(m))
-                                   : 1;
+            const int splits = [&]() noexcept {
+                if (m > k_max_decode_m) return 1;
+                const std::int64_t max_keys = pos0 + static_cast<std::int64_t>(m);
+                if (max_keys < 128) return 1;
+                const int useful = static_cast<int>((max_keys + 127) / 128);
+                const int s = useful < 64 ? useful : 64;
+                return s > 1 ? s : 1;
+            }();
             const std::size_t need_scratch =
                 kernels::attn::muse_glimmer_attn_scratch_bytes(m, splits);
             if (need_scratch > state_->attn_scratch_bytes) {
@@ -309,7 +313,8 @@ PrefillResult MuseGlimmerRuntime::prefill(const PrefillRequest& req, draft::Draf
         set_slot_pages(0, req.page_ids);
     }
     if (req.start_pos == 0) {
-        reset_slot(0);
+        last_input_m_ = 0;
+        last_input_pos_ = 0;
     }
     draft::Drafter* const active_drafter = drafter != nullptr ? drafter : drafter_;
 
