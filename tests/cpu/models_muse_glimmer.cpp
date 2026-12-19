@@ -286,16 +286,16 @@ void test_probe_footprint() {
     models::FootprintProbeInput in{};
     in.config = det.config;
     const gpu::ModelFootprint fp = models::probe_footprint(det, in);
-    const auto idx = static_cast<std::size_t>(kv::Format::fp8);
-    SEPPIA_TEST_CHECK(fp.kv_by_format[idx].bytes_per_page > 0);
-    SEPPIA_TEST_EQ(fp.kv_by_format[idx].bytes_per_page,
-                   kv::total_bytes(kv::Format::fp8, fp.kv_by_format[idx].page_tokens, det.config));
-    SEPPIA_TEST_EQ(kv::total_bytes(kv::Format::fp8, 1048576, det.config),
-                   std::size_t{6656} * 1048576u);
-    SEPPIA_TEST_EQ(kv::total_bytes(kv::Format::bf16, 1048576, det.config),
-                   std::size_t{13312} * 1048576u);
-    SEPPIA_TEST_CHECK(fp.kv_by_format[static_cast<std::size_t>(kv::Format::bf16)].bytes_per_page >
-                      fp.kv_by_format[idx].bytes_per_page);
+    const auto fp8_idx = static_cast<std::size_t>(kv::Format::fp8);
+    const auto bf16_idx = static_cast<std::size_t>(kv::Format::bf16);
+    SEPPIA_TEST_EQ(fp.kv_by_format[fp8_idx].bytes_per_page, std::size_t{0});
+    SEPPIA_TEST_EQ(fp.default_kv_format, kv::Format::bf16);
+    SEPPIA_TEST_CHECK(fp.prefer_default_kv_format);
+    SEPPIA_TEST_EQ(fp.kv_by_format[bf16_idx].bytes_per_page, std::size_t{13312});
+    SEPPIA_TEST_EQ(fp.kv_by_format[bf16_idx].fixed_bytes, std::size_t{39} * 2048u * 1024u);
+    SEPPIA_TEST_EQ(fp.embed_bytes, std::size_t{0});
+    SEPPIA_TEST_EQ(fp.pruned_unembed_bytes, std::size_t{0});
+    SEPPIA_TEST_CHECK(fp.static_dense_bytes > 0);
     SEPPIA_TEST_CHECK(!fp.supports_nvme_experts);
 }
 

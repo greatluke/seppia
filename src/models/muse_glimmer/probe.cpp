@@ -224,16 +224,32 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
         in.model_path, cfg, in.profile, in.loras, in.vision_path, in.ple_path, in.drafter_path,
         in.has_drafter, in.use_pruned_unembed);
     fp.supports_nvme_experts = false;
+    // The current text-only runtime keeps the embedding table on-device and keeps the
+    // raw GGUF quant blocks (no FP8 repack or pruned-unembed reserve).
+    fp.static_dense_bytes += fp.embed_bytes;
+    fp.embed_bytes = 0;
+    fp.pruned_unembed_bytes = 0;
+    fp.has_lowbit_gguf_dense = false;
+    fp.has_gguf_quant_dense = false;
+    fp.dense_fp8_repack_delta_bytes = 0;
+    // BF16 KV only: 13 full-attention layers keep a linear paged cache
+    // (2 * 2 KV heads * 128 dim * 2 bytes = 1024 bytes/token/layer = 13312 bytes/token),
+    // while 39 sliding-window layers keep a fixed 2048-token ring cache per layer.
+    fp.kv_by_format.fill(gpu::KvFormatFootprint{});
+    constexpr std::size_t k_muse_kv_bytes_per_token = 13u * 1024u;
+    constexpr std::size_t k_muse_ring_bytes = 39u * 1024u * 2048u;
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::bf16)] = gpu::KvFormatFootprint{
+        .page_tokens = 1,
+        .bytes_per_page = k_muse_kv_bytes_per_token,
+        .fixed_bytes = k_muse_ring_bytes,
+    };
+    fp.default_kv_format = kv::Format::bf16;
+    fp.prefer_default_kv_format = true;
+    fp.kv_fallback.fill(kv::Format::bf16);
     return fp;
 }
 
-std::unique_ptr<ModelRuntime> make_runtime_stub(const RuntimeConfig&, edit::Plan) {
-    throw std::runtime_error("muse_glimmer: runtime not implemented yet");
-}
-
 }  // namespace
-
-void register_family() { register_factory(ArchFamily::muse_glimmer, &make_runtime_stub); }
 
 const Family& family() noexcept {
     static constexpr Family k_family{
