@@ -309,12 +309,12 @@ SpecStats MuseGlimmerRuntime::run_spec_decode(
     int32_t anchor = anchor0;
     int pos = start_pos;
     std::array<int32_t, k_max_decode_m> committed{};
-    const float temp = sampling.temperature;
+    const float draft_temp = 0.0f;
     draft::Proposal prop{};
     bool prop_ready = false;
     if (forced_pos >= static_cast<int>(forced.size())) {
         const auto t0 = clk();
-        prop = drafter.propose(anchor, pos, temp, next_draft_seed(), stream);
+        prop = drafter.propose(anchor, pos, draft_temp, next_draft_seed(), stream);
         prof_propose_ms += elapsed_ms(t0, clk());
         prop_ready = true;
     }
@@ -348,7 +348,7 @@ SpecStats MuseGlimmerRuntime::run_spec_decode(
         const bool forced_round = forced_pos < static_cast<int>(forced.size());
         if (!forced_round && !prop_ready) {
             const auto t0 = clk();
-            prop = drafter.propose(anchor, pos, temp, next_draft_seed(), stream);
+            prop = drafter.propose(anchor, pos, draft_temp, next_draft_seed(), stream);
             prof_propose_ms += elapsed_ms(t0, clk());
             prop_ready = true;
         }
@@ -399,7 +399,7 @@ SpecStats MuseGlimmerRuntime::run_spec_decode(
             .bitmasks_host = masked ? bitmask.data() : nullptr,
             .bitmask_stride_words = masked ? bm_stride : 0,
             .record_taps = need_taps,
-            .allow_graph = false,
+            .allow_graph = true,
         });
         const auto t_step1 = clk();
         if (profile) {
@@ -482,7 +482,7 @@ SpecStats MuseGlimmerRuntime::run_spec_decode(
         const auto t_adv0 = clk();
         prop = drafter.advance(
             std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),
-            nullptr, taps_dev, round_pos + 1, temp, next_draft_seed(), stream);
+            nullptr, taps_dev, round_pos + 1, draft_temp, next_draft_seed(), stream);
         if (profile) prof_advance_ms += elapsed_ms(t_adv0, clk());
         prop_ready = true;
         bool keep_emit = true;

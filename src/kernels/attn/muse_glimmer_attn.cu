@@ -59,7 +59,9 @@ __global__ void __launch_bounds__(k_prep_threads, 2) muse_glimmer_prep_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int token = static_cast<int>(blockIdx.x);
-    const int64_t pos = args.pos0 + token;
+    const int64_t pos0 =
+        args.pos0_dev != nullptr ? static_cast<int64_t>(*args.pos0_dev) : args.pos0;
+    const int64_t pos = pos0 + token;
 
     __shared__ float s_cos[64];
     __shared__ float s_sin[64];
@@ -99,7 +101,9 @@ __global__ void __launch_bounds__(128) muse_glimmer_pack_kernel(MuseGlimmerPackK
                                                                  int start_token) {
     const int token = start_token + static_cast<int>(blockIdx.x);
     if (token >= args.tokens) return;
-    const int64_t pos = args.pos0 + token;
+    const int64_t pos0 =
+        args.pos0_dev != nullptr ? static_cast<int64_t>(*args.pos0_dev) : args.pos0;
+    const int64_t pos = pos0 + token;
     int64_t slot = args.ring_cache ? (pos % args.cache_capacity_tokens) : pos;
     if (args.block_table != nullptr) {
         const int64_t page = __ldg(args.block_table + (slot >> 4));
@@ -185,7 +189,9 @@ __global__ void __launch_bounds__(k_attn_threads, 2) muse_glimmer_attn_kernel(
     detail::load_bf16x4(
         args.q + (static_cast<std::size_t>(token) * k_q_heads + head1) * k_head_dim + 4 * lane, q1);
 
-    const int64_t p = args.pos0 + token;
+    const int64_t pos0 =
+        args.pos0_dev != nullptr ? static_cast<int64_t>(*args.pos0_dev) : args.pos0;
+    const int64_t p = pos0 + token;
     const int64_t low =
         args.window > 0 ? max(static_cast<int64_t>(0), p - static_cast<int64_t>(args.window) + 1)
                         : 0;
@@ -224,7 +230,7 @@ __global__ void __launch_bounds__(k_attn_threads, 2) muse_glimmer_attn_kernel(
             const int64_t key_pos = tile_start + j;
             const uint16_t* k_src;
             const uint16_t* v_src;
-            if (key_pos < args.pos0) {
+            if (key_pos < pos0) {
                 const int64_t slot = cache_slot(args, key_pos);
                 const std::size_t off =
                     (static_cast<std::size_t>(slot) * k_kv_heads + kv_head) * k_head_dim +
@@ -232,7 +238,7 @@ __global__ void __launch_bounds__(k_attn_threads, 2) muse_glimmer_attn_kernel(
                 k_src = args.k_cache + off;
                 v_src = args.v_cache + off;
             } else {
-                const int idx = static_cast<int>(key_pos - args.pos0);
+                const int idx = static_cast<int>(key_pos - pos0);
                 const std::size_t off =
                     (static_cast<std::size_t>(idx) * k_kv_heads + kv_head) * k_head_dim +
                     dchunk * 8;

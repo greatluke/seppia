@@ -8,6 +8,7 @@
 #include "core/memory.h"
 #include "core/stream.h"
 #include "models/common/batch.h"
+#include "models/common/graph.h"
 #include "models/common/model.h"
 #include "models/common/sampler.h"
 #include "models/muse_glimmer/arch.h"
@@ -38,6 +39,22 @@ inline constexpr int k_default_prefill_chunk = 512;
 inline constexpr int k_max_decode_m = 16;
 inline constexpr int k_spec_default_draft_tokens = 7;
 inline constexpr int k_max_step_inputs = 64;
+inline constexpr int k_graph_attn_splits = 16;
+inline constexpr int k_max_decode_graph_entries = 32;
+
+struct DecodeGraphKey {
+    int m = 0;
+    bool all_logits = false;
+    bool spec_logits = false;
+    bool taps = false;
+    bool paged = false;
+
+    bool operator==(const DecodeGraphKey& other) const noexcept {
+        return m == other.m && all_logits == other.all_logits &&
+               spec_logits == other.spec_logits && taps == other.taps &&
+               paged == other.paged;
+    }
+};
 
 struct LayerParams {
     nn::Linear q{};
@@ -96,6 +113,10 @@ struct State {
 
     cuda::DeviceBuffer tokens;
     std::int32_t* dev_tokens = nullptr;
+    std::int32_t* dev_pos0 = nullptr;
+    cuda::PinnedHost pos0_host;
+
+    model::GraphCache<DecodeGraphKey, std::monostate, k_max_decode_graph_entries> decode_graphs;
 
     cuda::Arena scratch;
     std::size_t scratch_bytes = 0;
@@ -188,10 +209,13 @@ class MuseGlimmerRuntime final : public ModelRuntime {
   private:
     void forward_tokens(nn::Ctx& c, int m, std::int64_t pos0, bool want_logits,
                         uint16_t* taps_out = nullptr, float* logits_out = nullptr,
-                        int logits_rows = 0);
+                        int logits_rows = 0, int forced_splits = 0,
+                        const std::int32_t* pos0_dev = nullptr);
     void run_chunk(std::span<const int32_t> tokens, int start_pos, bool want_logits,
                    uint16_t* taps_out = nullptr, float* logits_out = nullptr,
                    int logits_rows = 0);
+    void clear_decode_graphs();
+    void warm_decode_graphs();
     void run_prefill_chunk(std::span<const int32_t> tokens, int start_pos, bool want_logits,
                            bool record_taps, draft::Drafter* active_drafter);
     void ensure_taps_capacity(int rows, int slots);

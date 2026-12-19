@@ -1,5 +1,7 @@
 #include "models/muse_glimmer/internal.h"
 
+#include "core/perf.h"
+
 #include "kernels/attn/muse_glimmer_attn.h"
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
@@ -9,6 +11,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -25,7 +28,8 @@ bool q8_gemv_ready(const weights::Dense& w, int m) noexcept {
 }  // namespace
 
 void MuseGlimmerRuntime::forward_tokens(nn::Ctx& c, int m, std::int64_t pos0, bool want_logits,
-                                        uint16_t* taps_out, float* logits_out, int logits_rows) {
+                                        uint16_t* taps_out, float* logits_out, int logits_rows,
+                                        int forced_splits, const std::int32_t* pos0_dev) {
     if (m <= 0) return;
     const Stream stream = c.stream;
     const bool measuring = c.is_measuring();
@@ -112,6 +116,7 @@ void MuseGlimmerRuntime::forward_tokens(nn::Ctx& c, int m, std::int64_t pos0, bo
             prep.v_out = reinterpret_cast<std::uint16_t*>(v.data);
             prep.tokens = m;
             prep.pos0 = pos0;
+            prep.pos0_dev = pos0_dev;
             prep.use_rope = lp.use_rope;
             prep.rope_theta = model_.rope_theta;
             prep.qk_scale_factor = model_.qk_scale_factor;
@@ -120,6 +125,7 @@ void MuseGlimmerRuntime::forward_tokens(nn::Ctx& c, int m, std::int64_t pos0, bo
 
             const int splits = [&]() noexcept {
                 if (m > k_max_decode_m) return 1;
+                if (forced_splits > 0) return forced_splits;
                 const std::int64_t max_keys = pos0 + static_cast<std::int64_t>(m);
                 if (max_keys < 128) return 1;
                 const int useful = static_cast<int>((max_keys + 127) / 128);
@@ -143,6 +149,7 @@ void MuseGlimmerRuntime::forward_tokens(nn::Ctx& c, int m, std::int64_t pos0, bo
             const bool paged_global = full && state_->paged;
             attn.tokens = m;
             attn.pos0 = pos0;
+            attn.pos0_dev = pos0_dev;
             attn.window = full ? 0 : state_->window;
             attn.cache_capacity_tokens = full ? state_->max_ctx : state_->window;
             attn.ring_cache = !full;
@@ -161,6 +168,7 @@ void MuseGlimmerRuntime::forward_tokens(nn::Ctx& c, int m, std::int64_t pos0, bo
             pack.v_cache = v_cache_ptr(l);
             pack.tokens = m;
             pack.pos0 = pos0;
+            pack.pos0_dev = pos0_dev;
             pack.cache_capacity_tokens = full ? state_->max_ctx : state_->window;
             pack.ring_cache = !full;
             pack.block_table = paged_global ? state_->dev_block_table : nullptr;
@@ -271,11 +279,51 @@ void MuseGlimmerRuntime::run_chunk(std::span<const int32_t> tokens, int start_po
     if (m > std::max(state_->chunk_cap, k_max_decode_m)) {
         throw std::invalid_argument("muse_glimmer: internal chunk exceeds measured cap");
     }
+    const Stream stream = stream_.get();
     CUDA_CHECK(cudaMemcpyAsync(state_->dev_tokens, tokens.data(),
                                static_cast<std::size_t>(m) * sizeof(int32_t),
-                               cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream_.get())));
+                               cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream)));
     nn::Ctx ctx = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(),
-                                stream_.get());
+                                static_cast<cudaStream_t>(stream));
+    const bool stable_logits =
+        logits_out == nullptr || logits_out == state_->dev_logits ||
+        logits_out == state_->dev_spec_logits;
+    const bool stable_taps = taps_out == nullptr || taps_out == state_->dev_taps;
+    const bool graph_ok = cfg_.use_cuda_graphs && want_logits && m >= 1 &&
+                          m <= k_max_decode_m && stable_logits && stable_taps &&
+                          state_->dev_pos0 != nullptr;
+    if (graph_ok) {
+        const int32_t pos_host = static_cast<int32_t>(start_pos);
+        std::memcpy(state_->pos0_host.data(), &pos_host, sizeof(pos_host));
+        CUDA_CHECK(cudaMemcpyAsync(state_->dev_pos0, state_->pos0_host.data(),
+                                   sizeof(int32_t), cudaMemcpyHostToDevice,
+                                   static_cast<cudaStream_t>(stream)));
+        const DecodeGraphKey key{
+            .m = m,
+            .all_logits = logits_rows > 1,
+            .spec_logits = logits_out != nullptr && logits_out == state_->dev_spec_logits,
+            .taps = taps_out != nullptr,
+            .paged = state_->paged,
+        };
+        float* const dst_logits =
+            logits_out != nullptr ? logits_out : state_->dev_logits;
+        if (!state_->decode_graphs.contains(key)) {
+            // Make the token/position uploads visible before graph capture begins.
+            CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+        }
+        const auto replay = model::capture_or_replay(
+            state_->decode_graphs, key, static_cast<cudaStream_t>(stream), [&]() {
+                forward_tokens(ctx, m, start_pos, true, taps_out, dst_logits, logits_rows,
+                               k_graph_attn_splits, state_->dev_pos0);
+            });
+        auto& graph_metric =
+            key.all_logits ? perf::state().spec_graph : perf::state().decode_graph;
+        model::record_graph_result(graph_metric, replay);
+        if (replay.status == model::GraphReplay::fallback) {
+            forward_tokens(ctx, m, start_pos, want_logits, taps_out, logits_out, logits_rows);
+        }
+        return;
+    }
     forward_tokens(ctx, m, start_pos, want_logits, taps_out, logits_out, logits_rows);
 }
 

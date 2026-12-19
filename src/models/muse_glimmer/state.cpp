@@ -91,8 +91,16 @@ MuseGlimmerRuntime::MuseGlimmerRuntime(const RuntimeConfig& cfg, edit::Plan edit
     state_->dev_logits = static_cast<float*>(state_->logits.data());
 
     state_->tokens = cuda::DeviceBuffer(
-        static_cast<std::size_t>(std::max(state_->chunk_cap, k_max_step_inputs)) * sizeof(int32_t));
+        (static_cast<std::size_t>(std::max(state_->chunk_cap, k_max_step_inputs)) + 1u) *
+        sizeof(int32_t));
     state_->dev_tokens = static_cast<int32_t*>(state_->tokens.data());
+    state_->dev_pos0 = state_->dev_tokens +
+                       std::max(state_->chunk_cap, k_max_step_inputs);
+    {
+        auto pinned = cuda::try_pin(sizeof(int32_t));
+        state_->pos0_host = pinned.has_value() ? std::move(*pinned)
+                                               : cuda::PinnedHost::unpinned(sizeof(int32_t));
+    }
 
     state_->attn_scratch = cuda::Arena(k_min_attn_scratch_bytes);
     state_->attn_scratch_bytes = k_min_attn_scratch_bytes;
@@ -115,12 +123,54 @@ MuseGlimmerRuntime::MuseGlimmerRuntime(const RuntimeConfig& cfg, edit::Plan edit
     state_->scratch_bytes = align_up(std::max<std::size_t>(peak, std::size_t{64} << 20),
                                      k_align_bytes);
     state_->scratch = cuda::Arena(state_->scratch_bytes);
+    if (cfg_.use_cuda_graphs) warm_decode_graphs();
 }
 
 MuseGlimmerRuntime::~MuseGlimmerRuntime() noexcept {
+    if (state_) {
+        state_->decode_graphs.clear(stream_.get());
+    }
     if (stream_) {
         cuda::drain_teardown(stream_.get());
     }
+}
+
+void MuseGlimmerRuntime::clear_decode_graphs() {
+    if (state_) state_->decode_graphs.clear(stream_.get());
+}
+
+void MuseGlimmerRuntime::warm_decode_graphs() {
+    if (!cfg_.use_cuda_graphs || !state_) return;
+    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream_.get())));
+    nn::Ctx ctx = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(),
+                                static_cast<cudaStream_t>(stream_.get()));
+    auto capture_key = [&](const DecodeGraphKey& key, float* dst_logits, uint16_t* taps,
+                           int logits_rows) {
+        if (state_->decode_graphs.contains(key)) return;
+        const auto res = model::capture_only(
+            state_->decode_graphs, key, static_cast<cudaStream_t>(stream_.get()), [&]() {
+                forward_tokens(ctx, key.m, 0, true, taps, dst_logits, logits_rows,
+                               k_graph_attn_splits, state_->dev_pos0);
+            });
+        (void)res;
+    };
+    const bool saved_paged = state_->paged;
+    state_->paged = true;
+    capture_key(DecodeGraphKey{.m = 1, .all_logits = false, .spec_logits = false, .taps = false,
+                               .paged = true},
+                state_->dev_logits, nullptr, 0);
+    if (drafter_ != nullptr && captures_taps()) {
+        capture_key(DecodeGraphKey{.m = 1, .all_logits = false, .spec_logits = false, .taps = true,
+                                   .paged = true},
+                    state_->dev_logits, state_->dev_taps, 0);
+        const int max_prewarm = std::min(k_spec_default_draft_tokens + 1, k_max_decode_m);
+        for (int m = 2; m <= max_prewarm; ++m) {
+            capture_key(DecodeGraphKey{.m = m, .all_logits = true, .spec_logits = true,
+                                       .taps = true, .paged = true},
+                        state_->dev_spec_logits, state_->dev_taps, m);
+        }
+    }
+    state_->paged = saved_paged;
 }
 
 std::size_t MuseGlimmerRuntime::kv_bytes_for(int ctx_tokens) const noexcept {
@@ -199,6 +249,7 @@ void MuseGlimmerRuntime::ensure_taps_capacity(int rows, int slots) {
         state_->dev_taps != nullptr) {
         return;
     }
+    clear_decode_graphs();
     const int new_rows = std::max(rows, state_->taps_capacity_rows);
     const int new_slots = std::max(slots, state_->taps_capacity_slots);
     const std::size_t bytes = static_cast<std::size_t>(new_rows) *
@@ -211,6 +262,7 @@ void MuseGlimmerRuntime::ensure_taps_capacity(int rows, int slots) {
 }
 
 void MuseGlimmerRuntime::bind_drafter(draft::Drafter* drafter) {
+    clear_decode_graphs();
     drafter_ = drafter;
     tap_slot_.assign(static_cast<std::size_t>(k_layers), -1);
     num_taps_ = 0;
@@ -257,10 +309,12 @@ void MuseGlimmerRuntime::bind_drafter(draft::Drafter* drafter) {
         }
         const std::size_t needed = align_up(peak, k_align_bytes);
         if (needed > state_->scratch_bytes) {
+            clear_decode_graphs();
             state_->scratch_bytes = needed;
             state_->scratch = cuda::Arena(needed);
         }
     }
+    if (cfg_.use_cuda_graphs) warm_decode_graphs();
 }
 
 void MuseGlimmerRuntime::ensure_block_table_capacity(int pages) {

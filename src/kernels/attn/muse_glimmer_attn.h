@@ -46,6 +46,7 @@ struct MuseGlimmerPrep {
     uint16_t* v_out = nullptr;
     int tokens = 0;
     int64_t pos0 = 0;
+    const int32_t* pos0_dev = nullptr;
     bool use_rope = true;
     float rope_theta = k_muse_glimmer_rope_theta;
     float qk_scale_factor = k_muse_glimmer_qk_scale_factor;
@@ -63,6 +64,7 @@ struct MuseGlimmerPackKv {
     uint16_t* v_cache = nullptr;
     int tokens = 0;
     int64_t pos0 = 0;
+    const int32_t* pos0_dev = nullptr;
     int cache_capacity_tokens = 0;
     bool ring_cache = false;
     const int32_t* block_table = nullptr;
@@ -85,6 +87,7 @@ struct MuseGlimmerAttn {
     uint16_t* out = nullptr;
     int tokens = 0;
     int64_t pos0 = 0;
+    const int32_t* pos0_dev = nullptr;
     int window = 0;
     int cache_capacity_tokens = 0;
     bool ring_cache = false;
