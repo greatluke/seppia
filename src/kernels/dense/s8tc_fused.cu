@@ -633,44 +633,47 @@ s8tc_silu_q8_fused_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
     pdl_trigger();
 }
 
-template <weights::DenseFormat Fmt, int BT, bool IsM1, l2::Evict Evict>
-__device__ __forceinline__ void swiglu_k_pass(const uint8_t* __restrict__ tp,
-                                              const int32_t* __restrict__ q8_qs,
-                                              const float2* __restrict__ q8_ds, int n_blks,
-                                              int blk_start, int blk1, int active_m, int lane,
-                                              int gid, int gth, float (&acc)[BT][4]) {
+template <weights::DenseFormat Fmt, int BT, l2::Evict Evict>
+__device__ __forceinline__ void swiglu_k_pass_pair(
+    const uint8_t* __restrict__ tpg, const uint8_t* __restrict__ tpu,
+    const int32_t* __restrict__ q8_qs, const float2* __restrict__ q8_ds, int n_blks,
+    int blk_start, int blk1, int active_m, int lane, int gid, int gth,
+    float (&acc_g)[BT][4], float (&acc_u)[BT][4]) {
     constexpr std::size_t k_tb = s8tc_tile_bytes_ct<Fmt>();
     const uint64_t wpol = l2::policy<Evict>();
 #pragma unroll
     for (int bt = 0; bt < BT; ++bt) {
-        acc[bt][0] = 0.0f;
-        acc[bt][1] = 0.0f;
-        acc[bt][2] = 0.0f;
-        acc[bt][3] = 0.0f;
-    }
-    if (blk_start >= blk1) return;
-    if constexpr (BT >= 2) {
-#pragma unroll 1
-        for (int blk = blk_start; blk < blk1; blk += 4) {
-            const RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(
-                tp + static_cast<std::size_t>(blk) * k_tb, lane, gid, wpol);
-            mma_raw_tile_step<Fmt, BT, IsM1>(cur, q8_qs, q8_ds, n_blks, blk, active_m, gid, gth,
-                                             acc);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            acc_g[bt][j] = 0.0f;
+            acc_u[bt][j] = 0.0f;
         }
-    } else {
-        RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(
-            tp + static_cast<std::size_t>(blk_start) * k_tb, lane, gid, wpol);
-        int blk = blk_start;
-#pragma unroll 1
-        for (; blk + 4 < blk1; blk += 4) {
-            const RawTile<Fmt> nxt = fetch_raw_tile<Fmt, Evict>(
-                tp + static_cast<std::size_t>(blk + 4) * k_tb, lane, gid, wpol);
-            mma_raw_tile_step<Fmt, BT, IsM1>(cur, q8_qs, q8_ds, n_blks, blk, active_m, gid, gth,
-                                             acc);
-            cur = nxt;
-        }
-        mma_raw_tile_step<Fmt, BT, IsM1>(cur, q8_qs, q8_ds, n_blks, blk, active_m, gid, gth, acc);
     }
+    if (blk_start >= blk1) {
+        pdl_wait();
+        return;
+    }
+    RawTile<Fmt> cg = fetch_raw_tile<Fmt, Evict>(
+        tpg + static_cast<std::size_t>(blk_start) * k_tb, lane, gid, wpol);
+    RawTile<Fmt> cu = fetch_raw_tile<Fmt, Evict>(
+        tpu + static_cast<std::size_t>(blk_start) * k_tb, lane, gid, wpol);
+    pdl_wait();
+    int blk = blk_start;
+#pragma unroll 1
+    for (; blk + 4 < blk1; blk += 4) {
+        const RawTile<Fmt> ng = fetch_raw_tile<Fmt, Evict>(
+            tpg + static_cast<std::size_t>(blk + 4) * k_tb, lane, gid, wpol);
+        const RawTile<Fmt> nu = fetch_raw_tile<Fmt, Evict>(
+            tpu + static_cast<std::size_t>(blk + 4) * k_tb, lane, gid, wpol);
+        mma_raw_tile_step<Fmt, BT, false>(cg, q8_qs, q8_ds, n_blks, blk, active_m, gid, gth,
+                                          acc_g);
+        mma_raw_tile_step<Fmt, BT, false>(cu, q8_qs, q8_ds, n_blks, blk, active_m, gid, gth,
+                                          acc_u);
+        cg = ng;
+        cu = nu;
+    }
+    mma_raw_tile_step<Fmt, BT, false>(cg, q8_qs, q8_ds, n_blks, blk, active_m, gid, gth, acc_g);
+    mma_raw_tile_step<Fmt, BT, false>(cu, q8_qs, q8_ds, n_blks, blk, active_m, gid, gth, acc_u);
 }
 
 template <weights::DenseFormat Fmt, int BT, bool IsM1, l2::Evict Evict>
@@ -872,64 +875,84 @@ s8tc_swiglu_q8_kernel(const uint8_t* __restrict__ w_gate_tiles,
         return;
     }
 
-    pdl_wait();
     __shared__ float sm[2][4][16][8];
     __shared__ float sm_g_out[BT * 8][32];
     __shared__ uint32_t s_last;
     const std::size_t slice_stride = static_cast<std::size_t>(active_m) * 32u;
+    float acc_g[BT][4];
+    float acc_u[BT][4];
+    swiglu_k_pass_pair<Fmt, BT, Evict>(
+        w_gate_tiles + tile_off, w_up_tiles + tile_off, q8_qs, q8_ds, n_blks, blk_start, blk1,
+        active_m, lane, gid, gth, acc_g, acc_u);
 
-#pragma unroll 1
-    for (int pass = 0; pass < 2; ++pass) {
-        if (pass > 0) __syncthreads();
-        const uint8_t* tp = ((pass == 0) ? w_gate_tiles : w_up_tiles) + tile_off;
-        float acc[BT][4];
-        swiglu_k_pass<Fmt, BT, false, Evict>(tp, q8_qs, q8_ds, n_blks, blk_start, blk1, active_m,
-                                             lane, gid, gth, acc);
 #pragma unroll
-        for (int bt = 0; bt < BT; ++bt) {
-            if (bt > 0) __syncthreads();
-            sm[half_tile][sub_w][gid][2 * gth] = acc[bt][0];
-            sm[half_tile][sub_w][gid][2 * gth + 1] = acc[bt][1];
-            sm[half_tile][sub_w][gid + 8][2 * gth] = acc[bt][2];
-            sm[half_tile][sub_w][gid + 8][2 * gth + 1] = acc[bt][3];
-            __syncthreads();
-            const int m_base = bt * 8;
-            const int loc_m = min(8, active_m - m_base);
-            if (pass == 1 && split_k == 1) {
-                if (wid < loc_m) {
-                    const int gm = m_base + wid;
-                    const int ht = lane >> 4;
-                    const int r16 = lane & 15;
-                    const float g_sum = sm_g_out[gm][lane];
-                    const float u_sum = (sm[ht][0][r16][wid] + sm[ht][1][r16][wid]) +
-                                        (sm[ht][2][r16][wid] + sm[ht][3][r16][wid]);
-                    const std::size_t out_off =
-                        static_cast<std::size_t>(gm) * static_cast<std::size_t>(rows) +
-                        static_cast<std::size_t>(bx * 32 + lane);
-                    const std::size_t out_blk =
-                        static_cast<std::size_t>(gm) * static_cast<std::size_t>(rows >> 5) +
-                        static_cast<std::size_t>(bx);
-                    emit_swiglu_bf16_q8(g_sum, u_sum, out_bf16, out_off, q8_qs_out, q8_ds_out,
-                                        out_blk, lane);
-                }
-            } else if (tid < loc_m * 32) {
-                const int mi = tid >> 5;
-                const int lr = tid & 31;
-                const int gm = m_base + mi;
-                const int ht = lr >> 4;
-                const int r16 = lr & 15;
-                const float val = (sm[ht][0][r16][mi] + sm[ht][1][r16][mi]) +
-                                  (sm[ht][2][r16][mi] + sm[ht][3][r16][mi]);
-                if (split_k == 1) {
-                    sm_g_out[gm][lr] = val;
-                } else {
-                    const std::size_t base =
-                        static_cast<std::size_t>(bx * (2 * split_k) + sk + pass * split_k) *
-                            slice_stride +
-                        static_cast<std::size_t>(gm) * 32u + static_cast<std::size_t>(lr);
-                    __stcg(split_partial + base, val);
-                }
+    for (int bt = 0; bt < BT; ++bt) {
+        if (bt > 0) __syncthreads();
+        sm[half_tile][sub_w][gid][2 * gth] = acc_g[bt][0];
+        sm[half_tile][sub_w][gid][2 * gth + 1] = acc_g[bt][1];
+        sm[half_tile][sub_w][gid + 8][2 * gth] = acc_g[bt][2];
+        sm[half_tile][sub_w][gid + 8][2 * gth + 1] = acc_g[bt][3];
+        __syncthreads();
+        const int m_base = bt * 8;
+        const int loc_m = min(8, active_m - m_base);
+        if (tid < loc_m * 32) {
+            const int mi = tid >> 5;
+            const int lr = tid & 31;
+            const int gm = m_base + mi;
+            const int ht = lr >> 4;
+            const int r16 = lr & 15;
+            const float val = (sm[ht][0][r16][mi] + sm[ht][1][r16][mi]) +
+                              (sm[ht][2][r16][mi] + sm[ht][3][r16][mi]);
+            if (split_k == 1) {
+                sm_g_out[gm][lr] = val;
+            } else {
+                const std::size_t base =
+                    static_cast<std::size_t>(bx * (2 * split_k) + sk) * slice_stride +
+                    static_cast<std::size_t>(gm) * 32u + static_cast<std::size_t>(lr);
+                __stcg(split_partial + base, val);
             }
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int bt = 0; bt < BT; ++bt) {
+        if (bt > 0) __syncthreads();
+        sm[half_tile][sub_w][gid][2 * gth] = acc_u[bt][0];
+        sm[half_tile][sub_w][gid][2 * gth + 1] = acc_u[bt][1];
+        sm[half_tile][sub_w][gid + 8][2 * gth] = acc_u[bt][2];
+        sm[half_tile][sub_w][gid + 8][2 * gth + 1] = acc_u[bt][3];
+        __syncthreads();
+        const int m_base = bt * 8;
+        const int loc_m = min(8, active_m - m_base);
+        if (split_k == 1) {
+            if (wid < loc_m) {
+                const int gm = m_base + wid;
+                const int ht = lane >> 4;
+                const int r16 = lane & 15;
+                const float g_sum = sm_g_out[gm][lane];
+                const float u_sum = (sm[ht][0][r16][wid] + sm[ht][1][r16][wid]) +
+                                    (sm[ht][2][r16][wid] + sm[ht][3][r16][wid]);
+                const std::size_t out_off =
+                    static_cast<std::size_t>(gm) * static_cast<std::size_t>(rows) +
+                    static_cast<std::size_t>(bx * 32 + lane);
+                const std::size_t out_blk =
+                    static_cast<std::size_t>(gm) * static_cast<std::size_t>(rows >> 5) +
+                    static_cast<std::size_t>(bx);
+                emit_swiglu_bf16_q8(g_sum, u_sum, out_bf16, out_off, q8_qs_out, q8_ds_out, out_blk,
+                                    lane);
+            }
+        } else if (tid < loc_m * 32) {
+            const int mi = tid >> 5;
+            const int lr = tid & 31;
+            const int gm = m_base + mi;
+            const int ht = lr >> 4;
+            const int r16 = lr & 15;
+            const float val = (sm[ht][0][r16][mi] + sm[ht][1][r16][mi]) +
+                              (sm[ht][2][r16][mi] + sm[ht][3][r16][mi]);
+            const std::size_t base =
+                static_cast<std::size_t>(bx * (2 * split_k) + sk + split_k) * slice_stride +
+                static_cast<std::size_t>(gm) * 32u + static_cast<std::size_t>(lr);
+            __stcg(split_partial + base, val);
         }
     }
     if (split_k == 1) {
