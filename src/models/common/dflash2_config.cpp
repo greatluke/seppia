@@ -1,6 +1,8 @@
 #include "models/common/dflash2.h"
 
 #include "core/check.h"
+#include "core/checkpoint.h"
+#include "core/gguf.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -11,9 +13,14 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace seppia::dflash2 {
 namespace {
@@ -28,6 +35,133 @@ T json_opt(const nlohmann::json& obj, const char* key, T fallback) {
     const auto it = obj.find(key);
     if (it == obj.end() || it->is_null()) return fallback;
     return it->get<T>();
+}
+
+std::string dflash_gguf_key(std::string_view suffix) {
+    return std::string("dflash.") + std::string(suffix);
+}
+
+int gguf_to_int(int64_t value, std::string_view key) {
+    if (value < std::numeric_limits<int>::min() || value > std::numeric_limits<int>::max()) {
+        throw std::runtime_error("dflash2 gguf: metadata key '" + std::string(key) +
+                                 "' is out of int range");
+    }
+    return static_cast<int>(value);
+}
+
+int require_gguf_int(const gguf::File& file, std::string_view suffix) {
+    const std::string key = dflash_gguf_key(suffix);
+    const auto value = file.kv_i64(key);
+    if (!value.has_value()) {
+        throw std::runtime_error("dflash2 gguf: missing or non-integer metadata key '" + key +
+                                 "'");
+    }
+    return gguf_to_int(*value, key);
+}
+
+std::optional<int> optional_gguf_int(const gguf::File& file, std::string_view suffix) {
+    const std::string key = dflash_gguf_key(suffix);
+    const auto value = file.kv_i64(key);
+    if (!value.has_value()) return std::nullopt;
+    return gguf_to_int(*value, key);
+}
+
+std::optional<float> optional_gguf_float(const gguf::File& file, std::string_view suffix) {
+    const std::string key = dflash_gguf_key(suffix);
+    const auto value = file.kv_f64(key);
+    if (!value.has_value()) return std::nullopt;
+    return static_cast<float>(*value);
+}
+
+std::vector<int64_t> gguf_int_array(const gguf::Array& arr, std::string_view key) {
+    std::vector<int64_t> out;
+    auto push_signed = [&](auto values) {
+        out.reserve(values.size());
+        for (const auto& v : values) out.push_back(static_cast<int64_t>(v));
+    };
+    auto push_unsigned = [&](auto values) {
+        out.reserve(values.size());
+        for (const auto& v : values) {
+            if (static_cast<uint64_t>(v) >
+                static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                throw std::runtime_error("dflash2 gguf: metadata array '" + std::string(key) +
+                                         "' overflows int64");
+            }
+            out.push_back(static_cast<int64_t>(v));
+        }
+    };
+    if (const auto* v = std::get_if<std::vector<int8_t>>(&arr.data)) push_signed(*v);
+    else if (const auto* v = std::get_if<std::vector<int16_t>>(&arr.data)) push_signed(*v);
+    else if (const auto* v = std::get_if<std::vector<int32_t>>(&arr.data)) push_signed(*v);
+    else if (const auto* v = std::get_if<std::vector<int64_t>>(&arr.data)) push_signed(*v);
+    else if (const auto* v = std::get_if<std::vector<uint8_t>>(&arr.data)) push_unsigned(*v);
+    else if (const auto* v = std::get_if<std::vector<uint16_t>>(&arr.data)) push_unsigned(*v);
+    else if (const auto* v = std::get_if<std::vector<uint32_t>>(&arr.data)) push_unsigned(*v);
+    else if (const auto* v = std::get_if<std::vector<uint64_t>>(&arr.data)) push_unsigned(*v);
+    else {
+        throw std::runtime_error("dflash2 gguf: metadata key '" + std::string(key) +
+                                 "' is not an integer array");
+    }
+    return out;
+}
+
+std::vector<int> gguf_bool_array(const gguf::Array& arr, std::string_view key) {
+    std::vector<int> out;
+    auto push_bool = [&](auto values) {
+        out.reserve(values.size());
+        for (const auto& v : values) out.push_back(v ? 1 : 0);
+    };
+    if (const auto* v = std::get_if<std::vector<bool>>(&arr.data)) push_bool(*v);
+    else if (const auto* v = std::get_if<std::vector<uint8_t>>(&arr.data)) push_bool(*v);
+    else if (const auto* v = std::get_if<std::vector<int8_t>>(&arr.data)) push_bool(*v);
+    else if (const auto* v = std::get_if<std::vector<int16_t>>(&arr.data)) push_bool(*v);
+    else if (const auto* v = std::get_if<std::vector<int32_t>>(&arr.data)) push_bool(*v);
+    else if (const auto* v = std::get_if<std::vector<int64_t>>(&arr.data)) push_bool(*v);
+    else if (const auto* v = std::get_if<std::vector<uint16_t>>(&arr.data)) push_bool(*v);
+    else if (const auto* v = std::get_if<std::vector<uint32_t>>(&arr.data)) push_bool(*v);
+    else if (const auto* v = std::get_if<std::vector<uint64_t>>(&arr.data)) push_bool(*v);
+    else {
+        throw std::runtime_error("dflash2 gguf: metadata key '" + std::string(key) +
+                                 "' is not a boolean/integer array");
+    }
+    return out;
+}
+
+bool is_dflash_gguf_file(const std::filesystem::path& path) {
+    if (!checkpoint::is_gguf_file(path)) return false;
+    try {
+        const gguf::File file(path);
+        if (const auto arch = file.kv_string("general.architecture")) {
+            return *arch == "dflash";
+        }
+        return file.find_kv("dflash.block_count") != nullptr ||
+               file.find_kv("dflash.selector_rank") != nullptr;
+    } catch (...) {
+        return false;
+    }
+}
+
+std::optional<std::filesystem::path> find_dflash_gguf_in_dir(
+    const std::filesystem::path& dir) {
+    namespace fs = std::filesystem;
+    if (dir.empty()) return std::nullopt;
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) return std::nullopt;
+    std::vector<fs::path> candidates;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code file_ec;
+        if (!it->is_regular_file(file_ec)) continue;
+        const fs::path p = it->path();
+        if (parse::ascii_lower(os::path_utf8(p.extension())) != ".gguf") continue;
+        const std::string name = parse::ascii_lower(os::path_utf8(p.filename()));
+        if (name.find("dflash") == std::string::npos) continue;
+        if (is_dflash_gguf_file(p)) candidates.push_back(p);
+    }
+    if (candidates.empty()) return std::nullopt;
+    std::sort(candidates.begin(), candidates.end(), [](const fs::path& a, const fs::path& b) {
+        return os::path_utf8(a.filename()) < os::path_utf8(b.filename());
+    });
+    return candidates.front();
 }
 
 }
@@ -56,6 +190,9 @@ void Config::validate() const {
     SEPPIA_CHECK(rms_norm_eps > 0.0f, "dflash2: rms_norm_eps must be positive");
     SEPPIA_CHECK(rope_theta > 1.0f, "dflash2: rope_theta must be > 1");
     SEPPIA_CHECK(!target_layer_ids.empty(), "dflash2: target_layer_ids must not be empty");
+    for (int layer : target_layer_ids) {
+        SEPPIA_CHECK(layer >= 0, "dflash2: target_layer_ids must be non-negative");
+    }
     if (conv_kernel_size > 0) {
         SEPPIA_CHECK(conv_kernel_size <= k_max_conv_taps,
                      "dflash2: conv_kernel_size exceeds max supported taps");
@@ -123,8 +260,151 @@ Config parse_config_json(std::string_view json_text) {
     return cfg;
 }
 
-Config load_config(const std::filesystem::path& checkpoint_dir) {
-    return parse_config_json(os::read_text(checkpoint_dir / "config.json"));
+Config parse_gguf_config(const gguf::File& file) {
+    const auto arch = file.kv_string("general.architecture");
+    if (!arch.has_value() || *arch != "dflash") {
+        throw std::runtime_error("dflash2 gguf: general.architecture must be 'dflash'");
+    }
+    Config cfg{};
+    cfg.hidden_size = require_gguf_int(file, "embedding_length");
+    cfg.intermediate_size = require_gguf_int(file, "feed_forward_length");
+    cfg.num_layers = require_gguf_int(file, "block_count");
+    cfg.num_attention_heads = require_gguf_int(file, "attention.head_count");
+    cfg.num_kv_heads = optional_gguf_int(file, "attention.head_count_kv")
+                           .value_or(cfg.num_attention_heads);
+    const auto key_length = optional_gguf_int(file, "attention.key_length");
+    const auto value_length = optional_gguf_int(file, "attention.value_length");
+    if (key_length.has_value() && value_length.has_value() &&
+        *key_length != *value_length) {
+        throw std::runtime_error(
+            "dflash2 gguf: attention.key_length and attention.value_length differ");
+    }
+    cfg.head_dim = key_length.value_or(value_length.value_or(
+        cfg.hidden_size / std::max(cfg.num_attention_heads, 1)));
+    cfg.is_causal = file.kv_bool(dflash_gguf_key("attention.causal")).value_or(false);
+    cfg.rms_norm_eps =
+        optional_gguf_float(file, "attention.layer_norm_rms_epsilon").value_or(1e-6f);
+    cfg.rope_theta = optional_gguf_float(file, "rope.freq_base").value_or(10000.0f);
+
+    if (const auto vocab = file.kv_i64("dflash.vocab_size")) {
+        cfg.vocab_size = gguf_to_int(*vocab, "dflash.vocab_size");
+    } else if (const gguf::Array* tokens = file.kv_array("tokenizer.ggml.tokens");
+               tokens != nullptr && tokens->size() > 0) {
+        if (tokens->size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+            throw std::runtime_error("dflash2 gguf: tokenizer.ggml.tokens count out of int range");
+        }
+        cfg.vocab_size = static_cast<int>(tokens->size());
+    } else {
+        throw std::runtime_error(
+            "dflash2 gguf: missing vocab size (need dflash.vocab_size or tokenizer.ggml.tokens)");
+    }
+
+    if (const auto mask = file.kv_i64("tokenizer.ggml.mask_token_id")) {
+        cfg.mask_token_id = gguf_to_int(*mask, "tokenizer.ggml.mask_token_id");
+    } else if (const auto mask = file.kv_i64("dflash.mask_token_id")) {
+        cfg.mask_token_id = gguf_to_int(*mask, "dflash.mask_token_id");
+    } else {
+        throw std::runtime_error("dflash2 gguf: missing tokenizer.ggml.mask_token_id");
+    }
+
+    cfg.block_size = require_gguf_int(file, "block_size");
+    cfg.conv_kernel_size = optional_gguf_int(file, "conv_kernel_size").value_or(0);
+    cfg.conv_group_size = optional_gguf_int(file, "conv_group_size").value_or(0);
+    cfg.selector_rank = require_gguf_int(file, "selector_rank");
+    cfg.selector_top_k = optional_gguf_int(file, "selector_top_k").value_or(16);
+    cfg.sliding_window = optional_gguf_int(file, "attention.sliding_window").value_or(0);
+    cfg.use_sliding_window = cfg.sliding_window > 0;
+
+    if (const gguf::Array* pattern = file.kv_array("dflash.attention.sliding_window_pattern")) {
+        const char* key = "dflash.attention.sliding_window_pattern";
+        const std::vector<int> flags = gguf_bool_array(*pattern, key);
+        if (static_cast<int>(flags.size()) != cfg.num_layers) {
+            throw std::runtime_error(
+                "dflash2 gguf: dflash.attention.sliding_window_pattern length mismatch");
+        }
+        bool any_sliding = false;
+        bool any_full = false;
+        for (int flag : flags) {
+            if (flag != 0) any_sliding = true;
+            else any_full = true;
+        }
+        if (any_sliding && any_full) {
+            throw std::runtime_error(
+                "dflash2 gguf: mixed sliding_window_pattern is not supported by dflash2");
+        }
+        cfg.use_sliding_window = any_sliding;
+    }
+
+    const std::vector<int> raw_targets = [&] {
+        const std::string key = dflash_gguf_key("target_layers");
+        const gguf::Array* arr = file.kv_array(key);
+        if (arr == nullptr) {
+            throw std::runtime_error("dflash2 gguf: missing metadata array '" + key + "'");
+        }
+        const std::vector<int64_t> values = gguf_int_array(*arr, key);
+        std::vector<int> out;
+        out.reserve(values.size());
+        for (int64_t v : values) {
+            if (v < 1 || v > std::numeric_limits<int>::max()) {
+                throw std::runtime_error(
+                    "dflash2 gguf: dflash.target_layers entries must be positive 1-based indices");
+            }
+            out.push_back(static_cast<int>(v) - 1);
+        }
+        return out;
+    }();
+    cfg.target_layer_ids = raw_targets;
+    cfg.num_target_layers = optional_gguf_int(file, "num_target_layers").value_or(0);
+    cfg.valid_vocab_size = optional_gguf_int(file, "valid_vocab_size").value_or(0);
+    cfg.final_logit_softcapping =
+        optional_gguf_float(file, "final_logit_softcapping").value_or(0.0f);
+    if (const auto mult = optional_gguf_float(file, "output_multiplier"); mult.has_value()) {
+        cfg.output_multiplier = *mult;
+    } else if (const auto scale = optional_gguf_float(file, "logit_scale"); scale.has_value()) {
+        cfg.output_multiplier = *scale;
+    }
+    if (const auto mode = file.kv_string("dflash.selector_softcap_mode")) {
+        if (*mode == "after_correction") {
+            cfg.softcap_mode = SoftcapMode::after_correction;
+        } else if (*mode == "before_correction") {
+            cfg.softcap_mode = SoftcapMode::before_correction;
+        } else {
+            throw std::invalid_argument("dflash2: unknown selector_softcap_mode: " +
+                                        std::string(*mode));
+        }
+    } else if (const auto after =
+                   file.kv_bool("dflash.selector_softcap_after_correction")) {
+        cfg.softcap_mode =
+            *after ? SoftcapMode::after_correction : SoftcapMode::before_correction;
+    }
+    cfg.shift_label = file.kv_bool("dflash.shift_label").value_or(false);
+    cfg.validate();
+    return cfg;
+}
+
+Config load_config(const std::filesystem::path& checkpoint_path) {
+    std::error_code ec;
+    if (checkpoint_path.empty() || !std::filesystem::exists(checkpoint_path, ec)) {
+        throw std::runtime_error("dflash2: checkpoint path does not exist: " +
+                                 os::path_utf8(checkpoint_path));
+    }
+    if (std::filesystem::is_directory(checkpoint_path, ec)) {
+        const std::filesystem::path config_path = checkpoint_path / "config.json";
+        if (!std::filesystem::is_regular_file(config_path, ec)) {
+            throw std::runtime_error("dflash2: directory has no config.json: " +
+                                     os::path_utf8(checkpoint_path));
+        }
+        return parse_config_json(os::read_text(config_path));
+    }
+    if (checkpoint::is_gguf_file(checkpoint_path)) {
+        const gguf::File file(checkpoint_path);
+        return parse_gguf_config(file);
+    }
+    return parse_config_json(os::read_text(checkpoint_path));
+}
+
+bool is_gguf_path(const std::filesystem::path& path) {
+    return checkpoint::is_gguf_file(path);
 }
 
 std::optional<std::filesystem::path> resolve_checkpoint_dir(const std::filesystem::path& path) {
@@ -139,7 +419,36 @@ std::optional<std::filesystem::path> resolve_checkpoint_dir(const std::filesyste
     return dir;
 }
 
+std::optional<std::filesystem::path> resolve_checkpoint_path(const std::filesystem::path& path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (path.empty() || !fs::exists(path, ec)) return std::nullopt;
+    if (fs::is_regular_file(path, ec)) {
+        if (is_gguf_path(path)) {
+            if (is_dflash2_checkpoint(path)) return path;
+            return std::nullopt;
+        }
+        if (const auto dir = resolve_checkpoint_dir(path);
+            dir.has_value() && is_dflash2_checkpoint(*dir)) {
+            return *dir;
+        }
+        return std::nullopt;
+    }
+    if (!fs::is_directory(path, ec)) return std::nullopt;
+    if (const auto dir = resolve_checkpoint_dir(path);
+        dir.has_value() && is_dflash2_checkpoint(*dir)) {
+        return *dir;
+    }
+    return find_dflash_gguf_in_dir(path);
+}
+
 bool is_dflash2_checkpoint(const std::filesystem::path& path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (path.empty() || !fs::exists(path, ec)) return false;
+    if (fs::is_regular_file(path, ec) && is_gguf_path(path)) {
+        return is_dflash_gguf_file(path);
+    }
     const auto dir = resolve_checkpoint_dir(path);
     if (!dir.has_value()) return false;
     try {
@@ -200,6 +509,8 @@ std::optional<std::filesystem::path> discover_checkpoint(const std::filesystem::
     if (model_path.empty()) return std::nullopt;
     std::error_code ec;
     const fs::path abs = fs::absolute(model_path, ec).lexically_normal();
+    if (is_dflash2_checkpoint(abs)) return abs;
+    if (!fs::exists(abs, ec)) return std::nullopt;
     fs::path dir = fs::is_directory(abs, ec) ? abs : abs.parent_path();
     if (dir.filename().empty()) dir = dir.parent_path();
     const std::string stem = parse::ascii_lower(os::path_utf8(dir.filename()));
@@ -217,6 +528,40 @@ std::optional<std::filesystem::path> discover_checkpoint(const std::filesystem::
             if (is_dflash2_checkpoint(it->path())) return it->path();
         }
         ec.clear();
+    }
+
+    auto scan_gguf_dir = [&](const fs::path& root, const std::function<bool(const std::string&)>& accept)
+        -> std::optional<fs::path> {
+        if (root.empty()) return std::nullopt;
+        std::vector<fs::path> candidates;
+        for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code file_ec;
+            if (!it->is_regular_file(file_ec)) continue;
+            const fs::path p = it->path();
+            if (parse::ascii_lower(os::path_utf8(p.extension())) != ".gguf") continue;
+            const std::string name = parse::ascii_lower(os::path_utf8(p.filename()));
+            if (name.find("dflash") == std::string::npos) continue;
+            if (!accept(name)) continue;
+            if (is_dflash_gguf_file(p)) candidates.push_back(p);
+        }
+        ec.clear();
+        if (candidates.empty()) return std::nullopt;
+        std::sort(candidates.begin(), candidates.end(), [](const fs::path& a, const fs::path& b) {
+            return os::path_utf8(a.filename()) < os::path_utf8(b.filename());
+        });
+        return candidates.front();
+    };
+
+    if (const auto found = scan_gguf_dir(dir, [](const std::string&) { return true; })) {
+        return found;
+    }
+    const fs::path parent = dir.parent_path();
+    if (const auto found = scan_gguf_dir(parent, [&](const std::string& name) {
+            return name.starts_with(stem + "-dflash") || name.starts_with(stem + "_dflash") ||
+                   (name.find("dflash") != std::string::npos &&
+                    !stem.empty() && name.find(stem) != std::string::npos);
+        })) {
+        return found;
     }
     return std::nullopt;
 }

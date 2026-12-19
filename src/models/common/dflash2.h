@@ -18,6 +18,10 @@
 #include <string_view>
 #include <vector>
 
+namespace seppia::gguf {
+class File;
+}
+
 #ifdef SEPPIA_HAS_CUDA
 #include "core/graph.h"
 #include "core/heap.h"
@@ -220,6 +224,10 @@ inline void validate_shared_weights(const Config& cfg, const draft::SharedWeight
                  "dflash2: mask_token_id exceeds target embedding rows");
     SEPPIA_CHECK(shared.unembed.rows <= cfg.vocab_size,
                  "dflash2: target unembed rows exceed drafter vocab_size");
+    if (shared.embed_on_host) {
+        SEPPIA_CHECK(shared.embed.format == weights::DenseFormat::bf16,
+                     "dflash2: host embedding requires bf16 format");
+    }
 }
 
 inline constexpr std::size_t k_codebook_vram_headroom_bytes = std::size_t{512} << 20;
@@ -252,8 +260,11 @@ constexpr bool should_use_host_codebooks(std::optional<bool> explicit_pref,
 }
 
 Config parse_config_json(std::string_view json_text);
-Config load_config(const std::filesystem::path& checkpoint_dir);
+Config parse_gguf_config(const gguf::File& file);
+Config load_config(const std::filesystem::path& checkpoint_path);
 std::optional<std::filesystem::path> resolve_checkpoint_dir(const std::filesystem::path& path);
+std::optional<std::filesystem::path> resolve_checkpoint_path(const std::filesystem::path& path);
+bool is_gguf_path(const std::filesystem::path& path);
 bool is_dflash2_checkpoint(const std::filesystem::path& path);
 std::optional<std::filesystem::path> discover_checkpoint(const std::filesystem::path& model_path);
 bool wants_hybrid_dflash2(draft::Kind kind, const draft::Settings& settings,
