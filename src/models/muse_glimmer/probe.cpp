@@ -1,0 +1,254 @@
+#include "models/muse_glimmer/probe.h"
+
+#include "core/gguf.h"
+#include "models/common/footprint_helpers.h"
+#include "models/common/probe_helpers.h"
+#include "models/muse_glimmer/arch.h"
+#include "models/muse_glimmer/prompt.h"
+
+#include <nlohmann/json.hpp>
+
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+namespace seppia::models::muse_glimmer {
+namespace {
+
+bool contains_ci(std::string_view haystack, std::string_view needle) noexcept {
+    if (needle.empty()) return true;
+    if (haystack.size() < needle.size()) return false;
+    for (std::size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        bool match = true;
+        for (std::size_t j = 0; j < needle.size(); ++j) {
+            char a = haystack[i + j];
+            char b = needle[j];
+            if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+            if (a != b) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+bool matches_arch(std::string_view lower_arch) noexcept {
+    return lower_arch.find("muse-glimmer") != std::string_view::npos ||
+           lower_arch.find("muse_glimmer") != std::string_view::npos ||
+           lower_arch.find("museglimmer") != std::string_view::npos;
+}
+
+bool matches_json_arch(const nlohmann::json& j) noexcept {
+    if (!j.is_object()) return false;
+    if (const auto it = j.find("model_type"); it != j.end() && it->is_string()) {
+        if (contains_ci(it->get_ref<const std::string&>(), "muse_glimmer") ||
+            contains_ci(it->get_ref<const std::string&>(), "muse-glimmer")) {
+            return true;
+        }
+    }
+    if (const auto it = j.find("architectures"); it != j.end() && it->is_array()) {
+        for (const auto& item : *it) {
+            if (item.is_string() &&
+                contains_ci(item.get_ref<const std::string&>(), "museglimmer")) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool matches_json(const JsonProbeView& view) noexcept {
+    return matches_json_arch(view.root) || matches_json_arch(view.text);
+}
+
+ModelConfig default_config() noexcept { return ModelConfig::muse_glimmer_15_30b(); }
+
+Sampling muse_default_sampling() noexcept {
+    Sampling s{};
+    s.temperature = 1.0f;
+    s.top_p = 0.95f;
+    s.top_k = 64;
+    return s;
+}
+
+uint64_t count_mask_bits(uint64_t mask, int num_layers) noexcept {
+    uint64_t count = 0;
+    for (int l = 0; l < num_layers && l < 64; ++l) {
+        if (((mask >> l) & 1ULL) != 0) ++count;
+    }
+    return count;
+}
+
+uint64_t json_layer_types_mask(const nlohmann::json& text, int num_layers) {
+    const auto it = text.find("layer_types");
+    if (it == text.end()) return 0;
+    if (!it->is_array()) throw std::invalid_argument("muse_glimmer: layer_types must be an array");
+    if (static_cast<int>(it->size()) != num_layers) {
+        throw std::invalid_argument("muse_glimmer: layer_types length mismatch");
+    }
+    if (num_layers > 64) throw std::invalid_argument("muse_glimmer: too many layers");
+    uint64_t mask = 0;
+    for (int l = 0; l < num_layers; ++l) {
+        const auto& entry = (*it)[static_cast<std::size_t>(l)];
+        if (!entry.is_string()) {
+            throw std::invalid_argument("muse_glimmer: non-string layer_types entry");
+        }
+        const std::string& type = entry.get_ref<const std::string&>();
+        if (type == "full_attention" || type == "full") {
+            mask |= (uint64_t{1} << l);
+        } else if (type == "sliding_attention" || type == "window_attention" ||
+                   type == "local_attention" || type == "sliding") {
+        } else {
+            throw std::invalid_argument("muse_glimmer: unsupported layer type '" + type + "'");
+        }
+    }
+    return mask;
+}
+
+uint64_t json_no_rope_mask(const nlohmann::json& text, int num_layers, bool& present) {
+    present = false;
+    const auto it = text.find("layer_rope_theta");
+    if (it == text.end()) return 0;
+    if (!it->is_array()) {
+        throw std::invalid_argument("muse_glimmer: layer_rope_theta must be an array");
+    }
+    if (static_cast<int>(it->size()) != num_layers) {
+        throw std::invalid_argument("muse_glimmer: layer_rope_theta length mismatch");
+    }
+    if (num_layers > 64) throw std::invalid_argument("muse_glimmer: too many layers");
+    present = true;
+    uint64_t mask = 0;
+    for (int l = 0; l < num_layers; ++l) {
+        const auto& entry = (*it)[static_cast<std::size_t>(l)];
+        if (!entry.is_number()) {
+            throw std::invalid_argument("muse_glimmer: non-numeric layer_rope_theta entry");
+        }
+        if (!(entry.get<double>() > 0.0)) mask |= (uint64_t{1} << l);
+    }
+    return mask;
+}
+
+uint64_t gguf_full_mask(const gguf::File& file, std::string_view pfx, int num_layers,
+                        bool& present) {
+    present = false;
+    if (pfx.empty()) return 0;
+    const std::string key = std::string(pfx) + "attention.sliding_window_pattern";
+    const gguf::Array* arr = file.kv_array(key);
+    if (arr == nullptr) return 0;
+    const auto* bits = std::get_if<std::vector<bool>>(&arr->data);
+    if (bits == nullptr || static_cast<int>(bits->size()) != num_layers) {
+        throw std::invalid_argument("muse_glimmer: invalid " + key);
+    }
+    if (num_layers > 64) throw std::invalid_argument("muse_glimmer: too many layers");
+    present = true;
+    uint64_t mask = 0;
+    for (int l = 0; l < num_layers; ++l) {
+        if (!(*bits)[static_cast<std::size_t>(l)]) mask |= (uint64_t{1} << l);
+    }
+    return mask;
+}
+
+void finalize_masks(ModelConfig& cfg) {
+    if (cfg.full_layer_mask != 0) {
+        cfg.full_visits = static_cast<int>(count_mask_bits(cfg.full_layer_mask, cfg.num_layers));
+    }
+    cfg.sliding_visits = cfg.num_layers - cfg.full_visits;
+}
+
+void parse_json(const JsonProbeView& view, ModelConfig& cfg) {
+    const nlohmann::json& root = view.root;
+    const nlohmann::json& text = view.text;
+    cfg.qk_scale_factor = json_float(text, "qk_scale_factor", cfg.qk_scale_factor);
+    cfg.output_multiplier = json_float(text, "output_multiplier", cfg.output_multiplier);
+    cfg.post_norm_eps = json_float(text, "post_norm_eps", cfg.post_norm_eps);
+    const float softcap_text = json_float(text, "final_logit_softcapping", cfg.final_logit_softcap);
+    cfg.final_logit_softcap =
+        json_float(root, "final_logit_softcapping", json_float(text, "final_logit_softcap", softcap_text));
+    cfg.max_position_embeddings =
+        json_int(text, "max_position_embeddings", cfg.max_position_embeddings);
+    cfg.vision_image_token_id =
+        json_int(root, "image_token_id", json_int(text, "image_token_id", cfg.vision_image_token_id));
+    cfg.vision_video_token_id =
+        json_int(root, "video_token_id", json_int(text, "video_token_id", cfg.vision_video_token_id));
+
+    const uint64_t full_mask = json_layer_types_mask(text, cfg.num_layers);
+    bool has_rope_theta = false;
+    const uint64_t no_rope_mask = json_no_rope_mask(text, cfg.num_layers, has_rope_theta);
+    if (full_mask != 0) cfg.full_layer_mask = full_mask;
+    if (has_rope_theta) {
+        cfg.no_rope_layer_mask = no_rope_mask;
+        if (text.find("layer_types") == text.end() && no_rope_mask != 0) {
+            cfg.full_layer_mask = no_rope_mask;
+        }
+    } else if (cfg.full_layer_mask != 0) {
+        cfg.no_rope_layer_mask = cfg.full_layer_mask;
+    }
+    finalize_standard_transformer(&view, cfg);
+    finalize_masks(cfg);
+}
+
+void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) {
+    cfg.qk_scale_factor =
+        gguf_float(file, pfx, "qk_scale_factor",
+                   gguf_float(file, pfx, "attention.qk_scale_factor", cfg.qk_scale_factor));
+    cfg.output_multiplier = gguf_float(file, pfx, "logit_scale", cfg.output_multiplier);
+    cfg.final_logit_softcap =
+        gguf_float(file, pfx, "final_logit_softcapping", cfg.final_logit_softcap);
+    cfg.post_norm_eps =
+        gguf_float(file, pfx, "post_norm_eps",
+                   gguf_float(file, pfx, "attention.post_norm_eps", cfg.post_norm_eps));
+    cfg.max_position_embeddings =
+        gguf_int(file, pfx, "context_length", cfg.max_position_embeddings);
+
+    bool has_pattern = false;
+    const uint64_t full_mask = gguf_full_mask(file, pfx, cfg.num_layers, has_pattern);
+    if (has_pattern) {
+        cfg.full_layer_mask = full_mask;
+        cfg.no_rope_layer_mask = full_mask;
+    } else if (cfg.full_layer_mask != 0) {
+        cfg.no_rope_layer_mask = cfg.full_layer_mask;
+    }
+    finalize_standard_transformer(nullptr, cfg);
+    finalize_masks(cfg);
+}
+
+gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
+    const ModelConfig cfg = in.config.hidden > 0 ? in.config : default_config();
+    gpu::ModelFootprint fp = probe_standard_footprint(
+        in.model_path, cfg, in.profile, in.loras, in.vision_path, in.ple_path, in.drafter_path,
+        in.has_drafter, in.use_pruned_unembed);
+    fp.supports_nvme_experts = false;
+    return fp;
+}
+
+std::unique_ptr<ModelRuntime> make_runtime_stub(const RuntimeConfig&, edit::Plan) {
+    throw std::runtime_error("muse_glimmer: runtime not implemented yet");
+}
+
+}  // namespace
+
+void register_family() { register_factory(ArchFamily::muse_glimmer, &make_runtime_stub); }
+
+const Family& family() noexcept {
+    static constexpr Family k_family{
+        .id = ArchFamily::muse_glimmer,
+        .name = "muse_glimmer",
+        .matches_arch = &matches_arch,
+        .default_config = &default_config,
+        .parse_json = &parse_json,
+        .parse_gguf = &parse_gguf,
+        .chat_dialect = &chat_dialect,
+        .probe_footprint = &probe_footprint,
+        .matches_json = &matches_json,
+        .default_sampling = &muse_default_sampling,
+    };
+    return k_family;
+}
+
+}  // namespace seppia::models::muse_glimmer

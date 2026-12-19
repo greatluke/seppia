@@ -9,6 +9,7 @@
 #include "models/common/probe_helpers.h"
 #include "models/deepseek/probe.h"
 #include "models/inkling2/probe.h"
+#include "models/muse_glimmer/probe.h"
 #include "models/nemochonk/probe.h"
 #include "models/qwen35/probe.h"
 #include "models/qwen4/probe.h"
@@ -115,7 +116,7 @@ struct RegistryState {
     std::mutex mu;
     std::array<RuntimeFactory, k_arch_family_names.size()> factories{};
 };
-static_assert(k_arch_family_names.size() > static_cast<std::size_t>(ArchFamily::nemochonk));
+static_assert(k_arch_family_names.size() > static_cast<std::size_t>(ArchFamily::muse_glimmer));
 
 RegistryState& registry_state() {
     static RegistryState state;
@@ -155,6 +156,7 @@ std::span<const Family> families() noexcept {
         },
         deepseek::family(),
         nemochonk::family(),
+        muse_glimmer::family(),
     };
     return k_families;
 }

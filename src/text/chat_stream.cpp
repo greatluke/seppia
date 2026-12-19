@@ -330,7 +330,19 @@ void StreamParser::feed(int32_t tok, std::vector<Delta>& out) {
         return;
     }
     if (fmt.tokenizer.is_special(tok)) {
-        if (fmt.turn_open_id >= 0 && tok == fmt.turn_open_id) {
+        if (fmt.message_body_id >= 0 && tok == fmt.message_body_id) {
+            if (state_ == State::body) end_body(out);
+            if (state_ == State::header) {
+                header_ = decode_ids(header_ids_);
+                header_ids_.clear();
+                const bool reasoning =
+                    !fmt.dialect.reasoning_recipient.empty() &&
+                    header_.find(fmt.dialect.reasoning_recipient) != std::string::npos;
+                begin_body(reasoning ? Kind::thinking : Kind::text);
+            } else {
+                begin_body(Kind::text);
+            }
+        } else if (fmt.turn_open_id >= 0 && tok == fmt.turn_open_id) {
             end_body(out);
             state_ = State::header;
             header_ids_.clear();
@@ -444,6 +456,12 @@ std::string StreamParser::detok_flush() {
     std::string out = uni::utf8_lossy(pending_utf8_);
     pending_utf8_.clear();
     return out;
+}
+
+void StreamParser::begin_header() {
+    state_ = State::header;
+    header_ids_.clear();
+    header_.clear();
 }
 
 void StreamParser::begin_body(Kind kind) {

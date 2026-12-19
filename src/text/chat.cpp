@@ -269,6 +269,21 @@ std::string_view three_tier_lhm_effort(const Json& effort, bool thinking) {
     return "high";
 }
 
+std::string_view four_tier_lmhx_effort(const Json& effort, bool thinking) {
+    if (!thinking) return "low";
+    if (effort.is_number()) {
+        const double v = effort.get<double>();
+        return v < 0.3 ? "low" : v < 0.55 ? "medium" : v < 0.85 ? "high" : "xhigh";
+    }
+    if (!effort.is_string()) return "xhigh";
+    const std::string& level = effort.get_ref<const std::string&>();
+    if (level == "none" || level == "minimal" || level == "low") return "low";
+    if (level == "medium") return "medium";
+    if (level == "high") return "high";
+    if (level == "xhigh" || level == "max") return "xhigh";
+    return "high";
+}
+
 std::vector<int32_t> encode_prompt(const detail::FormatData& fmt, const std::string& text) {
     detail::RenderCache& cache = *fmt.cache;
     std::deque<std::shared_ptr<const detail::RenderCache::Entry>> entries;
@@ -426,7 +441,7 @@ ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_t
         }
     }
     const std::string effective =
-        (chat_template.empty() || template_missing_required)
+        (chat_template.empty() || template_missing_required || dialect.prefer_fallback_template)
             ? std::string(dialect.fallback_template)
             : chat_template;
     if (dialect.require_template && effective.empty()) {
@@ -486,6 +501,9 @@ ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_t
     } else {
         if (!dialect.turn_open.empty()) data->turn_open_id = require_id(tok, dialect.turn_open);
         if (!dialect.turn_close.empty()) data->turn_close_id = require_id(tok, dialect.turn_close);
+        if (!dialect.message_body_token.empty()) {
+            data->message_body_id = require_id(tok, dialect.message_body_token);
+        }
         if (!dialect.text_channel.empty()) {
             data->text_channel_id = require_id(tok, dialect.text_channel);
             data->content_kind[data->text_channel_id] = 2;
@@ -627,8 +645,9 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
     const ChatDialect& d = data_->dialect;
     const bool quant_effort = d.effort_policy == EffortPolicy::quantized_four_tier;
     const bool lhm_effort = d.effort_policy == EffortPolicy::three_tier_lhm;
+    const bool lmhx_effort = d.effort_policy == EffortPolicy::four_tier_lmhx;
     const bool effort_off_alias =
-        quant_effort && options.reasoning_effort.is_string() &&
+        (quant_effort || lmhx_effort) && options.reasoning_effort.is_string() &&
         uni::py_lower(uni::py_strip(options.reasoning_effort.get_ref<const std::string&>())) ==
             "off";
     const Json effort =
@@ -685,7 +704,8 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
         context["eos_token"] = std::string(data_->tokenizer.token_bytes_view(*eos));
     }
     context["reasoning_effort"] =
-        (!quant_effort && !lhm_effort && !py::truthy(options.enable_thinking) && effort.is_null())
+        (!quant_effort && !lhm_effort && !lmhx_effort && !py::truthy(options.enable_thinking) &&
+         effort.is_null())
             ? Json("none")
             : effort;
 
@@ -704,6 +724,9 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
     } else if (lhm_effort) {
         tier_level = three_tier_lhm_effort(effort, py::truthy(options.enable_thinking));
         context["reasoning_effort"] = std::string(tier_level);
+    } else if (lmhx_effort) {
+        tier_level = four_tier_lmhx_effort(effort, py::truthy(options.enable_thinking));
+        context["reasoning_effort"] = std::string(tier_level);
     } else {
         context["enable_thinking"] = passthrough_thinking_on;
     }
@@ -720,7 +743,8 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
             prompt.prefill_ids =
                 thinking_off ? no_thinking_prefill() : std::vector<int32_t>{data_->think_open_id};
         }
-    } else if (!passthrough_thinking_on && !options.force_tool_call && !has_tools) {
+    } else if (!lmhx_effort && d.message_body_token.empty() && !passthrough_thinking_on &&
+               !options.force_tool_call && !has_tools) {
         prompt.text += d.turn_open;
         prompt.text += d.text_channel;
         prompt.prefill_ids = no_thinking_prefill();
@@ -754,7 +778,11 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
 
 StreamParser ChatFormat::parser(std::span<const int32_t> prefill_ids, StreamOptions options) const {
     StreamParser p(data_, std::move(options));
-    if (data_->is_inline_tags()) p.begin_body(StreamParser::Kind::text);
+    if (data_->is_inline_tags()) {
+        p.begin_body(StreamParser::Kind::text);
+    } else if (data_->message_body_id >= 0) {
+        p.begin_header();
+    }
     std::vector<Delta> discard;
     for (const int32_t t : prefill_ids) p.feed(t, discard);
     p.num_tokens_ = 0;

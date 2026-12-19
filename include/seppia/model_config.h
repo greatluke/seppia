@@ -91,6 +91,36 @@ struct ModelConfig {
     int kv_lora_rank = 0;
     int qk_rope_head_dim = 0;
     int mla_page_tokens = 0;
+    float qk_scale_factor = 1.0f;
+    float output_multiplier = 1.0f;
+    float post_norm_eps = 0.0f;
+    float final_logit_softcap = 0.0f;
+    uint64_t full_layer_mask = 0;
+    uint64_t no_rope_layer_mask = 0;
+    int max_position_embeddings = 0;
+    int vision_image_token_id = 0;
+    int vision_video_token_id = 0;
+
+    constexpr bool layer_is_full_attention(int layer) const noexcept {
+        if (layer < 0 || layer >= num_layers || layer >= 64) return false;
+        if (full_layer_mask != 0) return ((full_layer_mask >> layer) & 1ULL) != 0;
+        return full_attn_interval > 0 && ((layer + 1) % full_attn_interval) == 0;
+    }
+    constexpr bool layer_uses_rope(int layer) const noexcept {
+        if (layer < 0 || layer >= 64) return false;
+        if (no_rope_layer_mask != 0) return ((no_rope_layer_mask >> layer) & 1ULL) == 0;
+        return true;
+    }
+    constexpr int full_attention_layer_count() const noexcept {
+        if (full_layer_mask != 0) {
+            int count = 0;
+            for (int l = 0; l < num_layers && l < 64; ++l) {
+                if (((full_layer_mask >> l) & 1ULL) != 0) ++count;
+            }
+            return count;
+        }
+        return full_attn_interval > 0 ? num_layers / full_attn_interval : num_layers;
+    }
 
     constexpr int gqa() const noexcept { return kv_heads > 0 ? q_heads / kv_heads : 0; }
     constexpr int kv_dim() const noexcept { return kv_heads * head_dim; }
@@ -223,6 +253,45 @@ struct ModelConfig {
             .rope_kind = RopeKind::alibi_rel,
             .has_vision = true,
             .has_mtp = true,
+        };
+    }
+
+    static constexpr uint64_t muse_glimmer_15_30b_full_layer_mask() noexcept {
+        uint64_t mask = 0;
+        for (int l = 3; l < 52; l += 4) mask |= (uint64_t{1} << l);
+        return mask;
+    }
+
+    static constexpr ModelConfig muse_glimmer_15_30b() noexcept {
+        constexpr uint64_t full_mask = muse_glimmer_15_30b_full_layer_mask();
+        return ModelConfig{
+            .hidden = 6656,
+            .num_layers = 52,
+            .num_visits = 52,
+            .full_visits = 13,
+            .sliding_visits = 39,
+            .q_heads = 32,
+            .kv_heads = 2,
+            .head_dim = 128,
+            .sliding_window = 2048,
+            .inter_size = 19968,
+            .vocab_size = 202048,
+            .vocab_padded = 202048,
+            .rotary_dim = 128,
+            .full_attn_interval = 4,
+            .rope_theta = 500000.0f,
+            .rms_norm_eps = 1e-5f,
+            .rope_kind = RopeKind::neox,
+            .has_vision = true,
+            .qk_scale_factor = 3.87f,
+            .output_multiplier = 0.19611613513818404f,
+            .post_norm_eps = 1e-8f,
+            .final_logit_softcap = 20.0f,
+            .full_layer_mask = full_mask,
+            .no_rope_layer_mask = full_mask,
+            .max_position_embeddings = 1048576,
+            .vision_image_token_id = 200092,
+            .vision_video_token_id = 200091,
         };
     }
 

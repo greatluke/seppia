@@ -29,6 +29,7 @@ struct FormatData {
     int32_t tool_close_id = -1;
     int32_t tool_args_id = -1;
     int32_t tool_call_id_id = -1;
+    int32_t message_body_id = -1;
     int32_t image_placeholder_id = -1;
     std::unordered_set<int32_t> stop_ids;
     std::vector<int32_t> grammar_hard_stop_ids;
