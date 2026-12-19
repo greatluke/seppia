@@ -224,11 +224,24 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
         in.model_path, cfg, in.profile, in.loras, in.vision_path, in.ple_path, in.drafter_path,
         in.has_drafter, in.use_pruned_unembed);
     fp.supports_nvme_experts = false;
-    // The current text-only runtime keeps the embedding table on-device and keeps the
-    // raw GGUF quant blocks (no FP8 repack or pruned-unembed reserve).
+    // The current text-only runtime keeps the embedding table on-device as raw Q4_K and
+    // repacks every other dense quantized matrix to s8tc_16x32 (no FP8 repack/pruned-unembed).
     fp.static_dense_bytes += fp.embed_bytes;
     fp.embed_bytes = 0;
     fp.pruned_unembed_bytes = 0;
+    if (!in.model_path.empty() && in.model_path.extension() == ".gguf") {
+        const std::size_t q_dim =
+            static_cast<std::size_t>(cfg.q_heads) * static_cast<std::size_t>(cfg.head_dim);
+        const std::size_t kv_dim =
+            static_cast<std::size_t>(cfg.kv_heads) * static_cast<std::size_t>(cfg.head_dim);
+        const std::size_t inter = static_cast<std::size_t>(std::max(0, cfg.inter_size));
+        const std::size_t hidden = static_cast<std::size_t>(cfg.hidden);
+        const std::size_t per_layer_elems = (3u * q_dim + 2u * kv_dim + 3u * inter) * hidden;
+        const std::size_t dense_elems =
+            static_cast<std::size_t>(cfg.num_layers) * per_layer_elems +
+            static_cast<std::size_t>(cfg.vocab_size) * hidden;
+        fp.static_dense_bytes += dense_elems / 16u;
+    }
     fp.has_lowbit_gguf_dense = false;
     fp.has_gguf_quant_dense = false;
     fp.dense_fp8_repack_delta_bytes = 0;

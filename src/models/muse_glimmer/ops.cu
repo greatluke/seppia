@@ -1,5 +1,6 @@
 #include "models/muse_glimmer/ops.h"
 
+#include "core/check.h"
 #include "core/cuda_check.h"
 
 #include <cmath>
@@ -18,6 +19,81 @@ __global__ void scale_softcap_logits_kernel(float* __restrict__ logits, std::siz
     logits[i] = v;
 }
 
+constexpr int k_fused_norm_threads = 512;
+constexpr int k_fused_norm_warps = k_fused_norm_threads / 32;
+
+__device__ __forceinline__ float block_sum(float v, float (&red)[k_fused_norm_warps]) {
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    if (lane == 0) red[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        float w = lane < k_fused_norm_warps ? red[lane] : 0.0f;
+        w += __shfl_xor_sync(0xFFFFFFFFu, w, 8);
+        w += __shfl_xor_sync(0xFFFFFFFFu, w, 4);
+        w += __shfl_xor_sync(0xFFFFFFFFu, w, 2);
+        w += __shfl_xor_sync(0xFFFFFFFFu, w, 1);
+        if (lane == 0) red[0] = w;
+    }
+    __syncthreads();
+    const float total = red[0];
+    __syncthreads();
+    return total;
+}
+
+__global__ void __launch_bounds__(k_fused_norm_threads)
+fused_residual_post_norm_kernel(const __nv_bfloat16* __restrict__ src,
+                                const __nv_bfloat16* __restrict__ x_in,
+                                const float* __restrict__ post_w,
+                                const float* __restrict__ next_w,
+                                __nv_bfloat16* __restrict__ x_out,
+                                __nv_bfloat16* __restrict__ next_out, int cols, float post_eps,
+                                float next_eps) {
+    extern __shared__ __nv_bfloat16 sx[];
+    __shared__ float red[k_fused_norm_warps];
+    const int tid = static_cast<int>(threadIdx.x);
+    const std::size_t row = static_cast<std::size_t>(blockIdx.x);
+    const std::size_t base = row * static_cast<std::size_t>(cols);
+    const __nv_bfloat16* srow = src + base;
+    const __nv_bfloat16* xrow = x_in + base;
+    __nv_bfloat16* orow = x_out + base;
+
+    float ss = 0.0f;
+    for (int c = tid; c < cols; c += k_fused_norm_threads) {
+        const float v = __bfloat162float(srow[c]);
+        ss = fmaf(v, v, ss);
+    }
+    const float inv = rsqrtf(block_sum(ss, red) / static_cast<float>(cols) + post_eps);
+    for (int c = tid; c < cols; c += k_fused_norm_threads) {
+        const float v = __bfloat162float(srow[c]);
+        const float w = post_w[c];
+        const __nv_bfloat16 p = __float2bfloat16_rn(v * inv * w);
+        const __nv_bfloat16 xn = __float2bfloat16_rn(__bfloat162float(xrow[c]) +
+                                                     __bfloat162float(p));
+        orow[c] = xn;
+        sx[c] = xn;
+    }
+    __syncthreads();
+    if (next_w == nullptr) return;
+    float ss2 = 0.0f;
+    for (int c = tid; c < cols; c += k_fused_norm_threads) {
+        const float v = __bfloat162float(sx[c]);
+        ss2 = fmaf(v, v, ss2);
+    }
+    const float inv2 = rsqrtf(block_sum(ss2, red) / static_cast<float>(cols) + next_eps);
+    __nv_bfloat16* nrow = next_out + base;
+    for (int c = tid; c < cols; c += k_fused_norm_threads) {
+        const float v = __bfloat162float(sx[c]);
+        const float w = next_w[c];
+        nrow[c] = __float2bfloat16_rn(v * inv2 * w);
+    }
+}
+
 }  // namespace
 
 void scale_softcap_logits_f32(float* logits, int rows, int vocab, float multiplier,
@@ -29,6 +105,23 @@ void scale_softcap_logits_f32(float* logits, int rows, int vocab, float multipli
     const unsigned blocks = static_cast<unsigned>((count + k_threads - 1) / k_threads);
     scale_softcap_logits_kernel<<<blocks, k_threads, 0, static_cast<cudaStream_t>(stream)>>>(
         logits, count, multiplier, softcap);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void fused_residual_post_norm(const __nv_bfloat16* src, const __nv_bfloat16* x_in,
+                              const float* post_w, const float* next_w, int rows, int cols,
+                              float post_eps, float next_eps, __nv_bfloat16* x_out,
+                              __nv_bfloat16* next_out, Stream stream) {
+    if (rows <= 0 || cols <= 0) return;
+    SEPPIA_CHECK(src != nullptr && x_in != nullptr && post_w != nullptr && x_out != nullptr,
+                 "muse_glimmer::fused_residual_post_norm: null argument");
+    SEPPIA_CHECK(next_w == nullptr || next_out != nullptr,
+                 "muse_glimmer::fused_residual_post_norm: missing next output");
+    SEPPIA_CHECK(cols <= 16384, "muse_glimmer::fused_residual_post_norm: cols too large");
+    fused_residual_post_norm_kernel<<<static_cast<unsigned>(rows), k_fused_norm_threads,
+                                      static_cast<std::size_t>(cols) * sizeof(__nv_bfloat16),
+                                      static_cast<cudaStream_t>(stream)>>>(
+        src, x_in, post_w, next_w, x_out, next_out, cols, post_eps, next_eps);
     CUDA_CHECK(cudaGetLastError());
 }
 

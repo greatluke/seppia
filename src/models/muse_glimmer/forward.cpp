@@ -1,6 +1,7 @@
 #include "models/muse_glimmer/internal.h"
 
 #include "kernels/attn/muse_glimmer_attn.h"
+#include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
 #include "models/muse_glimmer/ops.h"
 
@@ -12,6 +13,16 @@
 #include <string>
 
 namespace seppia::models::muse_glimmer {
+namespace {
+
+bool q8_gemv_ready(const weights::Dense& w, int m) noexcept {
+    return m >= 1 && m <= kernels::dense::k_max_batch_decode_m &&
+           w.layout == weights::DenseLayout::s8tc_16x32 &&
+           kernels::dense::s8tc_supports_format(w.format) &&
+           kernels::dense::can_prepare_q8_1(w, m);
+}
+
+}  // namespace
 
 void MuseGlimmerRuntime::forward_tokens(nn::Ctx& c, int m, std::int64_t pos0, bool want_logits) {
     if (m <= 0) return;
@@ -27,25 +38,63 @@ void MuseGlimmerRuntime::forward_tokens(nn::Ctx& c, int m, std::int64_t pos0, bo
         kernels::norm::rms_norm(x.data, static_cast<const float*>(nullptr), m, hidden,
                                 model_.rms_norm_eps, x.data, stream);
     }
+    auto h = c.alloc<__nv_bfloat16>(m, hidden);
+    auto h2 = c.alloc<__nv_bfloat16>(m, hidden);
+    if (!measuring) {
+        kernels::norm::rms_norm(x.data, weights_->layers[0].attn_norm, m, hidden,
+                                model_.rms_norm_eps, h.data, stream);
+    }
 
     for (int l = 0; l < k_layers; ++l) {
         const LayerParams& lp = weights_->layers[static_cast<std::size_t>(l)];
         auto layer_scope = c.scope();
 
-        auto h = c.alloc<__nv_bfloat16>(m, hidden);
-        if (!measuring) {
-            kernels::norm::rms_norm(x.data, lp.attn_norm, m, hidden, model_.rms_norm_eps,
-                                    h.data, stream);
+        const bool qkv_q8 =
+            !measuring && q8_gemv_ready(lp.q.w, m) && q8_gemv_ready(lp.k.w, m) &&
+            q8_gemv_ready(lp.v.w, m) && q8_gemv_ready(lp.gate.w, m) &&
+            lp.q.w.cols == hidden && lp.k.w.cols == hidden && lp.v.w.cols == hidden &&
+            lp.gate.w.cols == hidden;
+        nn::Tensor<__nv_bfloat16> q{};
+        nn::Tensor<__nv_bfloat16> k{};
+        nn::Tensor<__nv_bfloat16> v{};
+        nn::Tensor<__nv_bfloat16> gate{};
+        if (qkv_q8 && m == 1 && lp.qkv_fused.w.data != nullptr &&
+            kernels::dense::can_prepare_q8_1(lp.qkv_fused.w, 1)) {
+            const int qkv_rows = 2 * q_dim + 2 * kv_dim;
+            auto fused_out = c.alloc<__nv_bfloat16>(1, qkv_rows);
+            kernels::dense::prepare_q8_1(
+                h.data, 1, hidden, kernels::dense::q8_1_needs_sum(lp.q.w.format), stream, 0);
+            kernels::dense::gemv_bf16_prepared(h.data, 1, hidden, lp.qkv_fused.w, fused_out.data,
+                                               cfg_.facts, cfg_.profile.precision.paths, stream,
+                                               0);
+            q = nn::Tensor<__nv_bfloat16>{fused_out.data, 1, q_dim};
+            k = nn::Tensor<__nv_bfloat16>{fused_out.data + q_dim, 1, kv_dim};
+            v = nn::Tensor<__nv_bfloat16>{fused_out.data + q_dim + kv_dim, 1, kv_dim};
+            gate = nn::Tensor<__nv_bfloat16>{fused_out.data + q_dim + 2 * kv_dim, 1, q_dim};
+        } else {
+            q = c.alloc<__nv_bfloat16>(m, q_dim);
+            k = c.alloc<__nv_bfloat16>(m, kv_dim);
+            v = c.alloc<__nv_bfloat16>(m, kv_dim);
+            gate = c.alloc<__nv_bfloat16>(m, q_dim);
+            if (qkv_q8) {
+                kernels::dense::prepare_q8_1(
+                    h.data, m, hidden, kernels::dense::q8_1_needs_sum(lp.q.w.format), stream, 0);
+                kernels::dense::gemv_bf16_prepared(h.data, m, hidden, lp.q.w, q.data, cfg_.facts,
+                                                   cfg_.profile.precision.paths, stream, 0);
+                kernels::dense::gemv_bf16_prepared(h.data, m, hidden, lp.k.w, k.data, cfg_.facts,
+                                                   cfg_.profile.precision.paths, stream, 0);
+                kernels::dense::gemv_bf16_prepared(h.data, m, hidden, lp.v.w, v.data, cfg_.facts,
+                                                   cfg_.profile.precision.paths, stream, 0);
+                kernels::dense::gemv_bf16_prepared(h.data, m, hidden, lp.gate.w, gate.data,
+                                                   cfg_.facts, cfg_.profile.precision.paths, stream,
+                                                   0);
+            } else {
+                lp.q.forward(c, h, q);
+                lp.k.forward(c, h, k);
+                lp.v.forward(c, h, v);
+                lp.gate.forward(c, h, gate);
+            }
         }
-
-        auto q = c.alloc<__nv_bfloat16>(m, q_dim);
-        auto k = c.alloc<__nv_bfloat16>(m, kv_dim);
-        auto v = c.alloc<__nv_bfloat16>(m, kv_dim);
-        auto gate = c.alloc<__nv_bfloat16>(m, q_dim);
-        lp.q.forward(c, h, q);
-        lp.k.forward(c, h, k);
-        lp.v.forward(c, h, v);
-        lp.gate.forward(c, h, gate);
 
         auto attn_out = c.alloc<__nv_bfloat16>(m, q_dim);
         if (!measuring) {
@@ -112,39 +161,53 @@ void MuseGlimmerRuntime::forward_tokens(nn::Ctx& c, int m, std::int64_t pos0, bo
 
         auto o = c.alloc<__nv_bfloat16>(m, hidden);
         lp.out.forward(c, attn_out, o);
-        auto post_attn = c.alloc<__nv_bfloat16>(m, hidden);
         if (!measuring) {
-            kernels::norm::rms_norm(o.data, lp.post_attn_norm, m, hidden, model_.post_norm_eps,
-                                    post_attn.data, stream);
-            kernels::norm::add_inplace(x.data, post_attn.data,
-                                       static_cast<std::size_t>(m) * hidden, stream);
+            fused_residual_post_norm(o.data, x.data, lp.post_attn_norm, lp.ffn_norm, m, hidden,
+                                     model_.post_norm_eps, model_.rms_norm_eps, x.data, h2.data,
+                                     stream);
         }
 
-        auto h2 = c.alloc<__nv_bfloat16>(m, hidden);
-        if (!measuring) {
-            kernels::norm::rms_norm(x.data, lp.ffn_norm, m, hidden, model_.rms_norm_eps, h2.data,
-                                    stream);
-        }
         auto mlp_out = c.alloc<__nv_bfloat16>(m, hidden);
-        lp.mlp.forward(c, h2, mlp_out);
-        auto post_ffw = c.alloc<__nv_bfloat16>(m, hidden);
+        const bool mlp_fused =
+            !measuring && m <= kernels::dense::k_max_batch_decode_m && lp.mlp.is_split_gate() &&
+            lp.mlp.fc1.w.layout == weights::DenseLayout::s8tc_16x32 &&
+            lp.mlp.up.w.layout == weights::DenseLayout::s8tc_16x32 &&
+            lp.mlp.fc1.w.format == lp.mlp.up.w.format &&
+            kernels::dense::s8tc_supports_format(lp.mlp.fc1.w.format) &&
+            (lp.mlp.fc1.w.rows % 32) == 0 &&
+            kernels::dense::supports_gemv_swiglu(lp.mlp.fc1.w, lp.mlp.up.w, m) &&
+            kernels::dense::can_prepare_q8_1(lp.mlp.fc1.w, m) &&
+            kernels::dense::can_prepare_q8_1(lp.mlp.fc2.w, m);
+        if (mlp_fused) {
+            kernels::dense::prepare_q8_1(
+                h2.data, m, hidden, kernels::dense::q8_1_needs_sum(lp.mlp.fc1.w.format), stream, 0);
+            (void)kernels::dense::gemv_swiglu_bf16_prepared(
+                h2.data, m, hidden, lp.mlp.fc1.w, lp.mlp.up.w, nullptr, cfg_.facts,
+                cfg_.profile.precision.paths, stream, 0, 1);
+            kernels::dense::gemv_bf16_prepared(h2.data, m, lp.mlp.fc2.w.cols, lp.mlp.fc2.w,
+                                               mlp_out.data, cfg_.facts, cfg_.profile.precision.paths,
+                                               stream, 1);
+        } else {
+            lp.mlp.forward(c, h2, mlp_out);
+        }
+
+        const bool last = (l + 1 == k_layers);
+        const float* next_norm =
+            last ? (want_logits ? weights_->final_norm : nullptr)
+                 : weights_->layers[static_cast<std::size_t>(l + 1)].attn_norm;
         if (!measuring) {
-            kernels::norm::rms_norm(mlp_out.data, lp.post_ffw_norm, m, hidden,
-                                    model_.post_norm_eps, post_ffw.data, stream);
-            kernels::norm::add_inplace(x.data, post_ffw.data,
-                                       static_cast<std::size_t>(m) * hidden, stream);
+            fused_residual_post_norm(mlp_out.data, x.data, lp.post_ffw_norm, next_norm, m, hidden,
+                                     model_.post_norm_eps, model_.rms_norm_eps, x.data, h.data,
+                                     stream);
         }
     }
 
     if (want_logits) {
         auto head_scope = c.scope();
-        auto normed = c.alloc<__nv_bfloat16>(1, hidden);
-        if (!measuring) {
-            const __nv_bfloat16* last = x.data + static_cast<std::size_t>(m - 1) * hidden;
-            kernels::norm::rms_norm(last, weights_->final_norm, 1, hidden, model_.rms_norm_eps,
-                                    normed.data, stream);
-        }
-        nn::Tensor<const __nv_bfloat16> head_in{normed.data, 1, hidden};
+        const __nv_bfloat16* h_final =
+            h.data + (measuring ? std::size_t{0}
+                                : static_cast<std::size_t>(m - 1) * static_cast<std::size_t>(hidden));
+        nn::Tensor<const __nv_bfloat16> head_in{h_final, 1, hidden};
         nn::Tensor<float> head_out{state_->dev_logits, 1, model_.vocab_size};
         weights_->head.forward(c, head_in, head_out);
         if (!measuring) {

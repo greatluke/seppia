@@ -43,6 +43,7 @@ struct LayerParams {
     nn::Linear v{};
     nn::Linear out{};
     nn::Linear gate{};
+    nn::Linear qkv_fused{};
     nn::Mlp mlp{};
     const float* attn_norm = nullptr;
     const float* post_attn_norm = nullptr;
