@@ -37,7 +37,7 @@ namespace seppia::models::muse_glimmer {
 inline constexpr int k_kv_page_tokens = 16;
 inline constexpr int k_default_prefill_chunk = 512;
 inline constexpr int k_max_decode_m = 16;
-inline constexpr int k_spec_default_draft_tokens = 7;
+inline constexpr int k_spec_default_draft_tokens = 15;
 inline constexpr int k_max_step_inputs = 64;
 inline constexpr int k_graph_attn_splits = 8;
 inline constexpr int k_max_decode_graph_entries = 32;
