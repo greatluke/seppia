@@ -8,7 +8,10 @@
 #include "seppia/types.h"
 #include "seppia/weights_policy.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
+#include <limits>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -55,6 +58,76 @@ constexpr int round_half_even_pos(double x) noexcept {
     return static_cast<int>(out);
 }
 
+namespace grid_detail {
+
+inline std::uint64_t smart_tuple_hash_bits(int a, int b) noexcept {
+    constexpr std::uint64_t k_prime1 = 11400714785074694791ULL;
+    constexpr std::uint64_t k_prime2 = 14029467366897019727ULL;
+    constexpr std::uint64_t k_prime5 = 2870177450012600261ULL;
+    auto rotl31 = [](std::uint64_t x) noexcept { return (x << 31) | (x >> 33); };
+    std::uint64_t acc = k_prime5;
+    const int items[2] = {a, b};
+    for (int item : items) {
+        const auto lane = static_cast<std::uint64_t>(static_cast<std::uint64_t>(item));
+        acc += lane * k_prime2;
+        acc = rotl31(acc);
+        acc *= k_prime1;
+    }
+    acc += static_cast<std::uint64_t>(2u) ^ (k_prime5 ^ 3527539ULL);
+    if (acc == std::numeric_limits<std::uint64_t>::max()) return 1546275796ULL;
+    return acc;
+}
+
+inline GridDims smart_resize_dims(int height_px, int width_px, int patch_px, int merge,
+                                  int max_tokens) noexcept {
+    if (height_px <= 0 || width_px <= 0 || patch_px <= 0 || merge <= 0) return {};
+    const double tile = static_cast<double>(patch_px) * static_cast<double>(merge);
+    double ideal_h = static_cast<double>(height_px) / tile;
+    double ideal_w = static_cast<double>(width_px) / tile;
+    const double ratio = ideal_h > 0.0 ? (ideal_w / ideal_h) : 1.0;
+    const int mt = max_tokens > 0 ? max_tokens : 4096;
+    if (ideal_h * ideal_w > static_cast<double>(mt)) {
+        ideal_h = std::sqrt(static_cast<double>(mt) / ratio);
+        ideal_w = ideal_h * ratio;
+    }
+    const int fh = static_cast<int>(std::floor(ideal_h));
+    const int ch = static_cast<int>(std::ceil(ideal_h));
+    const int fw = static_cast<int>(std::floor(ideal_w));
+    const int cw = static_cast<int>(std::ceil(ideal_w));
+    struct Slot { bool used = false; int a = 0; int b = 0; };
+    std::array<Slot, 8> table{};
+    auto insert = [&](int a, int b) noexcept {
+        const std::uint64_t hash = smart_tuple_hash_bits(a, b);
+        std::size_t i = static_cast<std::size_t>(hash) & 7u;
+        std::uint64_t perturb = hash;
+        for (;;) {
+            Slot& sl = table[i];
+            if (!sl.used) { sl.used = true; sl.a = a; sl.b = b; return; }
+            if (sl.a == a && sl.b == b) return;
+            perturb >>= 5;
+            i = (i * 5u + 1u + static_cast<std::size_t>(perturb)) & 7u;
+        }
+    };
+    insert(fh, fw); insert(fh, cw); insert(ch, fw); insert(ch, cw);
+    bool have = false;
+    int bh = 0, bw = 0;
+    const double aspect = static_cast<double>(height_px) / static_cast<double>(width_px);
+    double best_err = 0.0;
+    for (const Slot& sl : table) {
+        if (!sl.used || sl.a < 1 || sl.b < 1) continue;
+        if (static_cast<long long>(sl.a) * sl.b > mt) continue;
+        const double err = std::fabs(static_cast<double>(sl.a) / static_cast<double>(sl.b) - aspect);
+        if (!have || err < best_err) { have = true; bh = sl.a; bw = sl.b; best_err = err; }
+    }
+    if (!have) {
+        bh = std::max(1, round_half_even_pos(ideal_h));
+        bw = std::max(1, round_half_even_pos(ideal_w));
+    }
+    return GridDims{bh, bw, bh * bw};
+}
+
+}  // namespace grid_detail
+
 struct GridSpec {
     int tile_px = 40;
     int row_extra_tokens = 0;
@@ -64,9 +137,15 @@ struct GridSpec {
     int max_side_px = 0;
     ResizePolicy resize_policy = ResizePolicy::area_u8;
     AlphaBg alpha_bg = AlphaBg::checkerboard;
+    int patch_px = 0;
+    int merge_size = 0;
 
     constexpr GridDims dims(int height_px, int width_px) const noexcept {
         if (height_px <= 0 || width_px <= 0) return {};
+        if (patch_px > 0 && merge_size > 0) {
+            return grid_detail::smart_resize_dims(height_px, width_px, patch_px, merge_size,
+                                                  max_tokens);
+        }
         const int step = tile_px > 0 ? tile_px : 40;
         int h = height_px;
         int w = width_px;

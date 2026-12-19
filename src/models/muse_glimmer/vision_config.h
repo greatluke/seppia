@@ -36,4 +36,6 @@ inline constexpr bool is_full_attention_layer(int layer) noexcept {
     return layer == k_layers - 1 || (((layer + 1) % 4) == 0);
 }
 
+inline constexpr std::size_t k_bf16_weight_bytes = 3849152768ULL;
+inline constexpr std::size_t k_workspace_bytes_per_token = 360000ULL;
 }  // namespace seppia::models::muse_glimmer::vision_cfg

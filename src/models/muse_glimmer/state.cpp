@@ -1,10 +1,14 @@
 #include "models/muse_glimmer/internal.h"
 
 #include "models/muse_glimmer/ops.h"
+#include "core/log.h"
+#include "core/os.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -48,6 +52,28 @@ MuseGlimmerRuntime::MuseGlimmerRuntime(const RuntimeConfig& cfg, edit::Plan edit
     state_->chunk_cap = std::clamp(chunk_requested, 1, k_default_prefill_chunk);
 
     weights_ = load_weights(cfg_, model_, stream_.get());
+    {
+        const int req_chunk = cfg_.profile.prefill_chunk_tokens > 0
+                                  ? cfg_.profile.prefill_chunk_tokens
+                                  : vision_cfg::k_max_image_tokens;
+        vision_max_tokens_ = std::clamp(
+            std::min(vision_cfg::k_max_image_tokens, req_chunk), 1, vision_cfg::k_max_image_tokens);
+        if (cfg_.vision_mode != gpu::VisionMode::off) {
+            std::optional<std::filesystem::path> vpath = cfg_.vision_path;
+            if (!vpath.has_value() || vpath->empty()) {
+                vpath = find_muse_glimmer_mmproj(cfg_.model_path);
+            }
+            if (vpath.has_value() && !vpath->empty()) {
+                MuseVisionConfig vcfg{};
+                vcfg.max_tokens = vision_max_tokens_;
+                const bool allow_resident = cfg_.vision_mode != gpu::VisionMode::dynamic;
+                vision_ = std::make_unique<MuseVisionEncoder>(
+                    *vpath, cfg_.facts, cfg_.profile.precision.paths, stream_.get(),
+                    allow_resident, cfg_.profile.precision.vision, vcfg);
+                log::info("muse_glimmer: vision encoder loaded (" + os::path_utf8(*vpath) + ")");
+            }
+        }
+    }
 
     state_->global_slot.fill(-1);
     state_->local_slot.fill(-1);
@@ -127,6 +153,7 @@ MuseGlimmerRuntime::MuseGlimmerRuntime(const RuntimeConfig& cfg, edit::Plan edit
 }
 
 MuseGlimmerRuntime::~MuseGlimmerRuntime() noexcept {
+    vision_.reset();
     if (state_) {
         state_->decode_graphs.clear(stream_.get());
     }

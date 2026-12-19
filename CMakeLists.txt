@@ -296,6 +296,7 @@ seppia_static_library(seppia_model_muse_glimmer_host
   src/models/muse_glimmer/names.cpp
   src/models/muse_glimmer/probe.cpp
   src/models/muse_glimmer/prompt.cpp
+  src/models/muse_glimmer/vision_processor.cpp
 )
 target_link_libraries(seppia_model_muse_glimmer_host PUBLIC seppia_core_host seppia_gpu_host seppia_weights seppia_text)
 target_link_libraries(seppia_model_muse_glimmer_host PRIVATE seppia_models_common_host nlohmann_json::nlohmann_json)
@@ -739,6 +740,8 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/muse_glimmer/muse_glimmer.cpp
     src/models/muse_glimmer/ops.cu
     src/models/muse_glimmer/state.cpp
+    src/models/muse_glimmer/vision.cpp
+    src/models/muse_glimmer/vision_kernels.cu
   )
   target_link_libraries(seppia_model_muse_glimmer PUBLIC
     seppia_model_muse_glimmer_host
@@ -934,6 +937,18 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu models_nemochonk tests/cpu/models_nemochonk.cpp seppia_model_nemochonk_host seppia_models_common_host seppia_gpu_host seppia_text seppia_image nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_muse_glimmer tests/cpu/models_muse_glimmer.cpp seppia_model_muse_glimmer_host seppia_models_common_host seppia_gpu_host seppia_text nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_muse_glimmer_loader tests/cpu/models_muse_glimmer_loader.cpp seppia_model_muse_glimmer_host seppia_models_common_host seppia_gpu_host seppia_text nlohmann_json::nlohmann_json)
+  if(SEPPIA_ENABLE_CUDA)
+    seppia_add_test(cpu models_muse_glimmer_vision tests/cpu/models_muse_glimmer_vision.cpp
+                    seppia_model_muse_glimmer seppia_models_common seppia_gpu_cuda seppia_kernels_norm
+                    seppia_kernels_blas seppia_kernels_common seppia_model_muse_glimmer_host
+                    seppia_models_common_host seppia_gpu_host seppia_text seppia_edit_host
+                    seppia_weights nlohmann_json::nlohmann_json)
+    seppia_add_test(l1 kernels_muse_glimmer_vision_gpu tests/muse_glimmer/vision/test_vision_gpu.cpp
+                    seppia_model_muse_glimmer seppia_models_common seppia_gpu_cuda seppia_kernels_norm
+                    seppia_kernels_blas seppia_kernels_common seppia_model_muse_glimmer_host
+                    seppia_models_common_host seppia_gpu_host seppia_text seppia_edit_host
+                    seppia_weights nlohmann_json::nlohmann_json)
+  endif()
   seppia_add_test(cpu models_deepseek_probe tests/cpu/models_deepseek_probe.cpp seppia_model_deepseek_host seppia_models_common_host seppia_gpu_host seppia_text seppia_image nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_deepseek_engram tests/cpu/models_deepseek_engram.cpp seppia_model_deepseek_host seppia_models_common_host seppia_text)
   seppia_add_test(cpu models_logprob_capture tests/cpu/models_logprob_capture.cpp seppia_models_common_host)

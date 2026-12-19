@@ -1,5 +1,6 @@
 #include "models/muse_glimmer/vision.h"
 #include "test_support.h"
+#include "seppia/engine.h"
 
 #include <algorithm>
 #include <cmath>
@@ -72,6 +73,19 @@ void test_smart_resize_table() {
         SEPPIA_TEST_EQ(h % 28, 0);
         SEPPIA_TEST_EQ(w % 28, 0);
         SEPPIA_TEST_CHECK((h / 28) * (w / 28) <= 4096);
+        image::GridSpec mg{};
+        mg.tile_px = 28;
+        mg.max_tokens = 4096;
+        mg.alpha_bg = image::AlphaBg::white;
+        mg.patch_px = 14;
+        mg.merge_size = 2;
+        SEPPIA_TEST_EQ(mg.tokens(c.h, c.w), (c.eh / 28) * (c.ew / 28));
+        SEPPIA_TEST_EQ(mg.dims(c.h, c.w).rows, c.eh / 28);
+        SEPPIA_TEST_EQ(mg.dims(c.h, c.w).cols, c.ew / 28);
+        image::GridSpec mg512 = mg;
+        mg512.max_tokens = 512;
+        const auto [h512, w512] = vision::smart_resize(c.h, c.w, 14, 2, 512);
+        SEPPIA_TEST_EQ(mg512.tokens(c.h, c.w), (h512 / 28) * (w512 / 28));
     }
     // Caps for non-default max_tokens.
     const auto [h64, w64] = vision::smart_resize(320, 80, 14, 2, 64);

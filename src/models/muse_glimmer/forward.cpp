@@ -29,7 +29,8 @@ bool q8_gemv_ready(const weights::Dense& w, int m) noexcept {
 
 void MuseGlimmerRuntime::forward_tokens(nn::Ctx& c, int m, std::int64_t pos0, bool want_logits,
                                         uint16_t* taps_out, float* logits_out, int logits_rows,
-                                        int forced_splits, const std::int32_t* pos0_dev) {
+                                        int forced_splits, const std::int32_t* pos0_dev,
+                                        std::span<const PrefillImageSpan> image_spans) {
     if (m <= 0) return;
     const Stream stream = c.stream;
     const bool measuring = c.is_measuring();
@@ -43,6 +44,23 @@ void MuseGlimmerRuntime::forward_tokens(nn::Ctx& c, int m, std::int64_t pos0, bo
 
     auto x = c.alloc<__nv_bfloat16>(m, hidden);
     weights_->embed.forward(c, state_->dev_tokens, m, x);
+    if (!measuring && !image_spans.empty()) {
+        const std::size_t row_bytes = static_cast<std::size_t>(hidden) * sizeof(uint16_t);
+        for (const PrefillImageSpan& sp : image_spans) {
+            if (sp.emb_dev == nullptr) continue;
+            const int lo = static_cast<int>(std::max<std::int64_t>(pos0, sp.begin));
+            const int hi = static_cast<int>(
+                std::min<std::int64_t>(pos0 + m, sp.end));
+            if (lo >= hi) continue;
+            CUDA_CHECK(cudaMemcpyAsync(
+                reinterpret_cast<std::byte*>(x.data) +
+                    static_cast<std::size_t>(lo - static_cast<int>(pos0)) * row_bytes,
+                static_cast<const std::byte*>(sp.emb_dev) +
+                    static_cast<std::size_t>(lo - sp.begin) * row_bytes,
+                static_cast<std::size_t>(hi - lo) * row_bytes, cudaMemcpyDeviceToDevice,
+                static_cast<cudaStream_t>(stream)));
+        }
+    }
     if (!measuring) {
         kernels::norm::rms_norm(x.data, static_cast<const float*>(nullptr), m, hidden,
                                 model_.rms_norm_eps, x.data, stream);
@@ -356,7 +374,8 @@ void MuseGlimmerRuntime::run_chunk(std::span<const int32_t> tokens, int start_po
 
 void MuseGlimmerRuntime::run_prefill_chunk(std::span<const int32_t> tokens, int start_pos,
                                            bool want_logits, bool record_taps,
-                                           draft::Drafter* active_drafter) {
+                                           draft::Drafter* active_drafter,
+                                           std::span<const PrefillImageSpan> image_spans) {
     const int m = static_cast<int>(tokens.size());
     if (m <= 0) return;
     if (m > state_->chunk_cap) {
@@ -369,7 +388,8 @@ void MuseGlimmerRuntime::run_prefill_chunk(std::span<const int32_t> tokens, int 
     nn::Ctx ctx = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), stream);
     const bool capture = record_taps && captures_taps();
     auto taps = capture ? ctx.alloc<uint16_t>(m, tap_row_elems()) : nn::Tensor<uint16_t>{};
-    forward_tokens(ctx, m, start_pos, want_logits, capture ? taps.data : nullptr);
+    forward_tokens(ctx, m, start_pos, want_logits, capture ? taps.data : nullptr, nullptr, 0, 0,
+                   nullptr, image_spans);
     if (active_drafter != nullptr) {
         active_drafter->note_prompt(tokens, capture ? taps.data : nullptr, start_pos, stream);
     }
@@ -393,6 +413,41 @@ PrefillResult MuseGlimmerRuntime::prefill(const PrefillRequest& req, draft::Draf
     }
     draft::Drafter* const active_drafter = drafter != nullptr ? drafter : drafter_;
 
+    std::vector<cuda::DeviceBuffer> encoded_bufs;
+    std::vector<PrefillImageSpan> image_spans;
+    if (!req.images.empty()) {
+        SEPPIA_CHECK(vision_ != nullptr,
+                     "muse_glimmer::prefill: prompt contains images but vision is disabled");
+        const image::GridSpec grid = vision_grid();
+        encoded_bufs.reserve(req.images.size());
+        image_spans.reserve(req.images.size());
+        for (const PromptImage& im : req.images) {
+            SEPPIA_CHECK(im.rgb != nullptr && im.height_px > 0 && im.width_px > 0 &&
+                             im.rgb->size() == static_cast<std::size_t>(im.height_px) *
+                                                   static_cast<std::size_t>(im.width_px) * 3u,
+                         "muse_glimmer::prefill: invalid prompt image");
+            const int expect_tokens = grid.tokens(im.height_px, im.width_px);
+            SEPPIA_CHECK(expect_tokens > 0, "muse_glimmer::prefill: image has no tokens");
+            cuda::DeviceBuffer emb = vision_->encode(im.rgb->data(), im.height_px, im.width_px);
+            SEPPIA_CHECK(vision_->last_tokens() == expect_tokens,
+                         "muse_glimmer::prefill: vision token count mismatch");
+            image_spans.push_back(PrefillImageSpan{
+                .begin = im.token_pos,
+                .end = im.token_pos + expect_tokens,
+                .emb_dev = emb.data(),
+            });
+            encoded_bufs.push_back(std::move(emb));
+        }
+    }
+    std::vector<int32_t> safe_tokens(req.tokens.begin(), req.tokens.end());
+    {
+        const int32_t image_tok = model_.vision_image_token_id > 0
+                                      ? model_.vision_image_token_id
+                                      : k_image_token_id;
+        for (int32_t& id : safe_tokens) {
+            if (id < 0) id = image_tok;
+        }
+    }
     int done = 0;
     while (done < total) {
         if (req.cancel.is_requested()) {
@@ -400,11 +455,14 @@ PrefillResult MuseGlimmerRuntime::prefill(const PrefillRequest& req, draft::Draf
         }
         const int n = std::min(state_->chunk_cap, total - done);
         const bool is_last = (done + n == total);
-        run_prefill_chunk(req.tokens.subspan(static_cast<std::size_t>(done),
-                                             static_cast<std::size_t>(n)),
-                          req.start_pos + done, is_last && req.wants_logits, req.record_taps,
-                          active_drafter);
+        run_prefill_chunk(
+            std::span<const int32_t>(safe_tokens.data() + done, static_cast<std::size_t>(n)),
+            req.start_pos + done, is_last && req.wants_logits, req.record_taps, active_drafter,
+            image_spans);
         done += n;
+    }
+    if (!image_spans.empty()) {
+        cuda::sync_setup(static_cast<cudaStream_t>(stream_.get()));
     }
     return PrefillResult{
         .last_logits_dev = req.wants_logits ? state_->dev_logits : nullptr,

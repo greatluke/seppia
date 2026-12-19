@@ -262,7 +262,9 @@ Image decode(std::span<const std::uint8_t> bytes, const Limits& limits) {
     eff.max_tokens = eff.max_tokens > 0 ? std::min(eff.max_tokens, cap) : cap;
     int out_height_px = height_px;
     int out_width_px = width_px;
-    if (eff.resize_policy == ResizePolicy::max_side_deferred_f32) {
+    if (eff.patch_px > 0 && eff.merge_size > 0) {
+        // Model-specific smart resize / preprocessing runs inside the vision encoder.
+    } else if (eff.resize_policy == ResizePolicy::max_side_deferred_f32) {
         if (eff.tokens(height_px, width_px) > eff.max_tokens) {
             throw Error("image exceeds maximum token limit");
         }

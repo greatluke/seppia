@@ -606,14 +606,36 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
             if (v.valid_vocab < pruned_hw.rows) {
                 pruned_hw.rows = v.valid_vocab;
             }
-            auto logits = c.alloc<float>(num_pred, pruned_hw.rows);
-            auto stage_vals = c.alloc<float>(num_pred, k_topk_chunks * top_k);
-            auto stage_ids = c.alloc<int32_t>(num_pred, k_topk_chunks * top_k);
-            if (seppia::kernels::dense::supports_gemv(pruned_hw, num_pred)) {
+            const bool row_gemv =
+                pruned_hw.format == weights::DenseFormat::q4_k &&
+                seppia::kernels::dense::supports_gemv(pruned_hw, 1);
+            const int logit_rows = row_gemv ? 1 : num_pred;
+            auto logits = c.alloc<float>(logit_rows, pruned_hw.rows);
+            auto stage_vals = c.alloc<float>(logit_rows, k_topk_chunks * top_k);
+            auto stage_ids = c.alloc<int32_t>(logit_rows, k_topk_chunks * top_k);
+            if (row_gemv) {
+                if (!c.is_measuring()) {
+                    for (int row = 0; row < num_pred; ++row) {
+                        seppia::kernels::dense::gemv(
+                            pred_hidden.data + static_cast<std::size_t>(row) * hidden, 1, hidden,
+                            pruned_hw, logits.data, *v.lm_head.facts, *v.lm_head.paths, c.stream);
+                        kernels::topk_candidates(
+                            logits.data, 1, v.valid_vocab, logits.cols, top_k,
+                            cfg.output_multiplier, pre_cap, stage_vals.data, stage_ids.data,
+                            cand_ids.data + static_cast<std::size_t>(row) * top_k,
+                            unary_logits.data + static_cast<std::size_t>(row) * top_k, c.stream,
+                            hw.row_map);
+                    }
+                }
+            } else if (seppia::kernels::dense::supports_gemv(pruned_hw, num_pred)) {
                 if (!c.is_measuring()) {
                     seppia::kernels::dense::gemv(pred_hidden.data, num_pred, hidden, pruned_hw,
                                                  logits.data, *v.lm_head.facts, *v.lm_head.paths,
                                                  c.stream);
+                    kernels::topk_candidates(logits.data, num_pred, v.valid_vocab, logits.cols,
+                                             top_k, cfg.output_multiplier, pre_cap, stage_vals.data,
+                                             stage_ids.data, cand_ids.data, unary_logits.data,
+                                             c.stream, hw.row_map);
                 }
             } else {
                 const bool need_dequant =
@@ -631,13 +653,11 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                         pred_hidden.data, hidden, w_bf16, hidden, logits.data, pruned_hw.rows, true,
                         num_pred, pruned_hw.rows, hidden, bws.data, bws.bytes, c.stream,
                         v.lm_head.paths->prefill_gemm, v.lm_head.facts->sms);
+                    kernels::topk_candidates(logits.data, num_pred, v.valid_vocab, logits.cols,
+                                             top_k, cfg.output_multiplier, pre_cap, stage_vals.data,
+                                             stage_ids.data, cand_ids.data, unary_logits.data,
+                                             c.stream, hw.row_map);
                 }
-            }
-            if (!c.is_measuring()) {
-                kernels::topk_candidates(logits.data, num_pred, v.valid_vocab, logits.cols, top_k,
-                                         cfg.output_multiplier, pre_cap, stage_vals.data,
-                                         stage_ids.data, cand_ids.data, unary_logits.data,
-                                         c.stream, hw.row_map);
             }
         }
     }

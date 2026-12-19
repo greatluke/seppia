@@ -414,7 +414,15 @@ void plan_offsets(MuseVisionWeights& w) {
 
 void validate_config(const MuseVisionConfig& cfg) {
     const MuseVisionConfig std{};
-    SEPPIA_CHECK(cfg == std, "muse vision: only the fixed 1.5-30B vision geometry is supported");
+    SEPPIA_CHECK(cfg.layers == std.layers && cfg.hidden == std.hidden && cfg.inter == std.inter &&
+                     cfg.heads == std.heads && cfg.head_dim == std.head_dim &&
+                     cfg.patch_px == std.patch_px && cfg.merge_size == std.merge_size &&
+                     cfg.pos_grid == std.pos_grid && cfg.merged == std.merged &&
+                     cfg.projector_hidden == std.projector_hidden && cfg.out_hidden == std.out_hidden &&
+                     cfg.norm_eps == std.norm_eps && cfg.rope_theta == std.rope_theta,
+                 "muse vision: only the fixed 1.5-30B vision geometry is supported");
+    SEPPIA_CHECK(cfg.max_tokens > 0 && cfg.max_tokens <= std.max_tokens,
+                 "muse vision: max_tokens out of range");
 }
 
 void fill_weights(MuseVisionWeights& w, const checkpoint::Bundle& bundle) {

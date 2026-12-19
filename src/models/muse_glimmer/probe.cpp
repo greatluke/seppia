@@ -5,10 +5,14 @@
 #include "models/common/probe_helpers.h"
 #include "models/muse_glimmer/arch.h"
 #include "models/muse_glimmer/prompt.h"
+#include "models/muse_glimmer/vision_config.h"
 
 #include <nlohmann/json.hpp>
+#include <algorithm>
+#include <optional>
 
 #include <cstdint>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -220,9 +224,56 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
 
 gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
     const ModelConfig cfg = in.config.hidden > 0 ? in.config : default_config();
+    std::optional<std::filesystem::path> vision_path = in.vision_path;
+    if ((!vision_path.has_value() || vision_path->empty()) &&
+        in.profile.vision_mode != gpu::VisionMode::off && !in.model_path.empty()) {
+        std::error_code ec;
+        const std::filesystem::path dir =
+            std::filesystem::is_directory(in.model_path, ec) ? in.model_path
+                                                              : in.model_path.parent_path();
+        auto scan = [&](const std::filesystem::path& d) -> std::optional<std::filesystem::path> {
+            std::error_code e2;
+            if (d.empty() || !std::filesystem::is_directory(d, e2)) return std::nullopt;
+            std::vector<std::filesystem::path> matches;
+            for (const auto& entry : std::filesystem::directory_iterator(d, e2)) {
+                if (e2 || !entry.is_regular_file(e2)) continue;
+                std::string name = entry.path().filename().string();
+                for (char& c : name) {
+                    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                }
+                if (name.find("mmproj") != std::string::npos && name.size() > 5 &&
+                    name.compare(name.size() - 5, 5, ".gguf") == 0) {
+                    matches.push_back(entry.path());
+                }
+            }
+            if (matches.empty()) return std::nullopt;
+            std::sort(matches.begin(), matches.end());
+            return matches.front();
+        };
+        if (auto found = scan(dir)) vision_path = *found;
+        else if (dir.has_parent_path()) {
+            if (auto found = scan(dir.parent_path())) vision_path = *found;
+        }
+    }
     gpu::ModelFootprint fp = probe_standard_footprint(
-        in.model_path, cfg, in.profile, in.loras, in.vision_path, in.ple_path, in.drafter_path,
+        in.model_path, cfg, in.profile, in.loras, vision_path, in.ple_path, in.drafter_path,
         in.has_drafter, in.use_pruned_unembed);
+    if (vision_path.has_value() && !vision_path->empty()) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(*vision_path, ec) && !ec) {
+            const int req_chunk = in.profile.prefill_chunk_tokens > 0
+                                      ? in.profile.prefill_chunk_tokens
+                                      : vision_cfg::k_max_image_tokens;
+            const int vmax = std::clamp(std::min(vision_cfg::k_max_image_tokens, req_chunk), 1,
+                                        vision_cfg::k_max_image_tokens);
+            const std::size_t workspace =
+                vision_cfg::k_workspace_bytes_per_token * static_cast<std::size_t>(vmax) +
+                (std::size_t{64} << 20);
+            fp.vision_bytes = vision_cfg::k_bf16_weight_bytes;
+            fp.vision_dynamic_peak_bytes = fp.vision_bytes + workspace;
+            fp.prefill_peak_bytes = std::max(fp.prefill_peak_bytes, workspace);
+        }
+    }
     constexpr std::size_t k_drafter_workspace_bytes = std::size_t{64} << 20;
     if (in.has_drafter && in.drafter_path.has_value() && !in.drafter_path->empty() &&
         fp.drafter_bytes > 0) {

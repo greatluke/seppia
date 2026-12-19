@@ -13,6 +13,7 @@
 #include "models/common/sampler.h"
 #include "models/muse_glimmer/arch.h"
 #include "models/muse_glimmer/load_muse.h"
+#include "models/muse_glimmer/vision.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
@@ -140,6 +141,12 @@ struct State {
     int prof_rows = 0;
 };
 
+struct PrefillImageSpan {
+    int begin = 0;
+    int end = 0;
+    const void* emb_dev = nullptr;
+};
+
 class MuseGlimmerRuntime final : public ModelRuntime {
   public:
     MuseGlimmerRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan);
@@ -166,7 +173,16 @@ class MuseGlimmerRuntime final : public ModelRuntime {
     int max_ctx_tokens() const noexcept override { return state_->max_ctx; }
     kv::Format kv_format() const noexcept override { return state_->kv_fmt; }
     std::size_t kv_bytes_for(int ctx_tokens) const noexcept override;
-    bool has_vision() const noexcept override { return false; }
+    bool has_vision() const noexcept override { return vision_ != nullptr; }
+    image::GridSpec vision_grid() const noexcept override {
+        image::GridSpec g{};
+        g.tile_px = vision_cfg::k_patch_px * vision_cfg::k_merge;
+        g.max_tokens = vision_max_tokens_;
+        g.alpha_bg = image::AlphaBg::white;
+        g.patch_px = vision_cfg::k_patch_px;
+        g.merge_size = vision_cfg::k_merge;
+        return g;
+    }
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
     bool has_native_mtp() const noexcept override { return false; }
     bool has_width(int m) const noexcept override { return m == 1; }
@@ -210,14 +226,16 @@ class MuseGlimmerRuntime final : public ModelRuntime {
     void forward_tokens(nn::Ctx& c, int m, std::int64_t pos0, bool want_logits,
                         uint16_t* taps_out = nullptr, float* logits_out = nullptr,
                         int logits_rows = 0, int forced_splits = 0,
-                        const std::int32_t* pos0_dev = nullptr);
+                        const std::int32_t* pos0_dev = nullptr,
+                        std::span<const PrefillImageSpan> image_spans = {});
     void run_chunk(std::span<const int32_t> tokens, int start_pos, bool want_logits,
                    uint16_t* taps_out = nullptr, float* logits_out = nullptr,
                    int logits_rows = 0);
     void clear_decode_graphs();
     void warm_decode_graphs();
     void run_prefill_chunk(std::span<const int32_t> tokens, int start_pos, bool want_logits,
-                           bool record_taps, draft::Drafter* active_drafter);
+                           bool record_taps, draft::Drafter* active_drafter,
+                           std::span<const PrefillImageSpan> image_spans = {});
     void ensure_taps_capacity(int rows, int slots);
     int tap_row_elems() const noexcept { return (num_taps_ > 0 ? num_taps_ : 1) * k_hidden; }
     bool captures_taps() const noexcept { return num_taps_ > 0 || wants_final_h_; }
@@ -238,6 +256,8 @@ class MuseGlimmerRuntime final : public ModelRuntime {
     draft::Drafter* drafter_ = nullptr;
     std::vector<int> tap_slot_;
     int num_taps_ = 0;
+    std::unique_ptr<MuseVisionEncoder> vision_;
+    int vision_max_tokens_ = vision_cfg::k_max_image_tokens;
     bool wants_final_h_ = false;
     std::vector<int> verify_widths_{1};
     int last_input_pos_ = 0;
