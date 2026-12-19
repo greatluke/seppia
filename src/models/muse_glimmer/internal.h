@@ -35,7 +35,8 @@ namespace seppia::models::muse_glimmer {
 
 inline constexpr int k_kv_page_tokens = 16;
 inline constexpr int k_default_prefill_chunk = 512;
-inline constexpr int k_max_decode_m = 8;
+inline constexpr int k_max_decode_m = 16;
+inline constexpr int k_spec_default_draft_tokens = 7;
 inline constexpr int k_max_step_inputs = 64;
 
 struct LayerParams {
@@ -110,6 +111,11 @@ struct State {
 
     models::Sampler sampler;
     bool batch_pool_initialized = false;
+
+    bool spec_profile = false;
+    double prof_forward_ms = 0.0;
+    double prof_sample_ms = 0.0;
+    int prof_rows = 0;
 };
 
 class MuseGlimmerRuntime final : public ModelRuntime {

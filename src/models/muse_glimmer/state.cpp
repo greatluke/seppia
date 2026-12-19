@@ -13,7 +13,7 @@ namespace seppia::models::muse_glimmer {
 namespace {
 
 constexpr std::size_t k_align_bytes = 256;
-constexpr std::size_t k_min_attn_scratch_bytes = std::size_t{16} << 20;
+constexpr std::size_t k_min_attn_scratch_bytes = std::size_t{18} << 20;
 
 constexpr std::size_t align_up(std::size_t v, std::size_t a) noexcept {
     return (v + a - 1) / a * a;
